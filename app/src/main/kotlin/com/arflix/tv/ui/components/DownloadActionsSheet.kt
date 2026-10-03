@@ -62,6 +62,7 @@ fun DownloadActionsSheet(
     onResume: (Long) -> Unit,
     onCancel: (Long) -> Unit,
     onDelete: (Long) -> Unit,
+    onDeleteUntilThis: (DownloadEntity) -> Unit = {},
     onRetry: (Long) -> Unit
 ) {
     val isVisible = download != null
@@ -207,6 +208,15 @@ fun DownloadActionsSheet(
                         tint = Color(0xFFFF5252)
                     ) {
                         onDismiss(); onDelete(download.id)
+                    }
+                    if (download.mediaType == "tv") {
+                        ActionRow(
+                            icon = Icons.Default.Delete,
+                            label = "Delete until this",
+                            tint = Color(0xFFFF5252)
+                        ) {
+                            onDismiss(); onDeleteUntilThis(download)
+                        }
                     }
                 }
             }

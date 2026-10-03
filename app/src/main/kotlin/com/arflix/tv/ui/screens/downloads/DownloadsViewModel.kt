@@ -278,6 +278,21 @@ class DownloadsViewModel @Inject constructor(
     fun resume(id: Long) = viewModelScope.launch { repository.resumeDownload(id) }
     fun cancel(id: Long) = viewModelScope.launch { repository.cancelDownload(id) }
     fun delete(id: Long) = viewModelScope.launch { repository.deleteDownload(id) }
+    fun deleteUntilThis(download: DownloadEntity) {
+        val seriesEps = _uiState.value.seriesDownloads[download.tmdbId] ?: return
+        val toDelete = seriesEps.filter {
+            val s = it.season ?: 0
+            val e = it.episode ?: 0
+            val targetS = download.season ?: 0
+            val targetE = download.episode ?: 0
+            s < targetS || (s == targetS && e <= targetE)
+        }
+        viewModelScope.launch {
+            toDelete.forEach { ep ->
+                repository.deleteDownload(ep.id)
+            }
+        }
+    }
     fun retry(id: Long) = viewModelScope.launch { repository.retryDownload(id) }
     fun deleteAllForSeries(tmdbId: Int) = viewModelScope.launch { repository.deleteAllForSeries(tmdbId) }
 }

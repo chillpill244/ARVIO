@@ -168,3 +168,9 @@ gradle-8.4-bin.zip
 _tmp_tv_perf/
 .sdlc
 secrets.defaults.properties
+
+web/
+docs/
+CLAUDE.md
+copilot-instructions.md
+node_modules/

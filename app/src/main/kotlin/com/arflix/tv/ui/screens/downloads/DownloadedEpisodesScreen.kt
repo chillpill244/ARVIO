@@ -158,6 +158,7 @@ fun DownloadedEpisodesScreen(
             onResume = { viewModel.resume(it) },
             onCancel = { viewModel.cancel(it) },
             onDelete = { viewModel.delete(it) },
+            onDeleteUntilThis = { viewModel.deleteUntilThis(it) },
             onRetry = { viewModel.retry(it) }
         )
 
