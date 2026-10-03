@@ -359,15 +359,6 @@ class DetailsViewModel @Inject constructor(
                 // Fetch logo URL concurrently with details to avoid ~1s delay
                 val logoDeferred = async { mediaRepository.getLogoUrl(mediaType, mediaId) }
 
-                // For TV shows, also load episodes
-                val episodesDeferred = if (mediaType == MediaType.TV) {
-                    async {
-                        loadDetailsPart("season $seasonToLoad episodes") {
-                            mediaRepository.getSeasonEpisodes(mediaId, seasonToLoad)
-                        } ?: emptyList<Episode>()
-                    }
-                } else null
-
                 // For TV shows, fetch season progress (watched/total per season).
                 // IMPORTANT: Initialize watched cache FIRST so fetchSeasonProgress()
                 // can read from the in-memory cache rather than falling back to a
@@ -382,6 +373,24 @@ class DetailsViewModel @Inject constructor(
                     async { fetchSeasonProgress(mediaId) }
                 } else null
 
+                // For TV shows, also load episodes
+                val episodesDeferred = if (mediaType == MediaType.TV) {
+                    async {
+                        val resumeInfo = runCatching { resumeDeferred.await() }.getOrNull()
+                        val seasonProgress = runCatching { seasonProgressDeferred?.await() }.getOrNull()
+                        val resolvedSeasonToLoad = initialSeason 
+                            ?: resumeInfo?.season 
+                            ?: seasonProgress?.nextUnwatched?.first 
+                            ?: 1
+                        
+                        val eps = loadDetailsPart("season $resolvedSeasonToLoad episodes") {
+                            mediaRepository.getSeasonEpisodes(mediaId, resolvedSeasonToLoad)
+                        } ?: emptyList<Episode>()
+                        
+                        resolvedSeasonToLoad to eps
+                    }
+                } else null
+
                 val requestMediaId = mediaId
                 val requestMediaType = mediaType
                 fun isCurrentRequest(): Boolean {
@@ -394,15 +403,18 @@ class DetailsViewModel @Inject constructor(
 
                 if (mediaType == MediaType.TV) {
                     launch {
-                        val firstEpisodes = runCatching { episodesDeferred?.await() }.getOrNull()
+                        val pair = runCatching { episodesDeferred?.await() }.getOrNull()
+                        val firstEpisodes = pair?.second
+                        val resolvedSeason = pair?.first ?: seasonToLoad
                         if (!firstEpisodes.isNullOrEmpty()) {
                             updateState { state ->
-                                if (state.currentSeason == seasonToLoad && state.episodes == firstEpisodes) {
+                                if (state.currentSeason == resolvedSeason && state.episodes == firstEpisodes) {
                                     state
                                 } else {
                                     state.copy(
                                         episodes = firstEpisodes,
-                                        currentSeason = seasonToLoad
+                                        currentSeason = resolvedSeason,
+                                        initialSeasonIndex = (resolvedSeason - 1).coerceAtLeast(0)
                                     )
                                 }
                             }
@@ -635,7 +647,8 @@ class DetailsViewModel @Inject constructor(
                 }
 
                 launch {
-                    val episodes = runCatching { episodesDeferred?.await() }.getOrNull()
+                    val pair = runCatching { episodesDeferred?.await() }.getOrNull()
+                    val episodes = pair?.second
                     if (!episodes.isNullOrEmpty()) {
                         val resumeTarget = runCatching { resumeDeferred.await() }.getOrNull()
                         val fallbackTargetSeason = initialSeason ?: resumeTarget?.season
@@ -822,7 +835,7 @@ class DetailsViewModel @Inject constructor(
                             )
                         }.onFailure { logDetailsLoadFailure("series VOD prefetch with IMDB ID", it) }
                         val resumeInfo = runCatching { resumeDeferred.await() }.getOrNull()
-                        val loadedEpisodes = runCatching { episodesDeferred?.await() }.getOrNull().orEmpty()
+                        val loadedEpisodes = runCatching { episodesDeferred?.await() }.getOrNull()?.second.orEmpty()
                         val targetSeason = initialSeason
                             ?: resumeInfo?.season
                             ?: loadedEpisodes.firstOrNull()?.seasonNumber
@@ -1157,6 +1170,19 @@ class DetailsViewModel @Inject constructor(
                 null
             }
 
+            val newInitialEpisodeIndex = if (mediaType == MediaType.TV && updatedEpisodes.isNotEmpty()) {
+                val targetEpisode = playTarget?.episode
+                val targetSeason = playTarget?.season
+                if (targetSeason != null && targetSeason == latestForEpisodes.currentSeason && targetEpisode != null) {
+                    updatedEpisodes.indexOfFirst { it.episodeNumber == targetEpisode }.coerceAtLeast(0)
+                } else {
+                    val nextUnwatched = updatedEpisodes.firstOrNull { !it.isWatched }
+                    if (nextUnwatched != null) updatedEpisodes.indexOf(nextUnwatched) else 0
+                }
+            } else {
+                _uiState.value.initialEpisodeIndex
+            }
+
             // Read latest state to avoid overwriting concurrent updates (e.g. seasonProgress)
             val latestState = _uiState.value
             _uiState.value = latestState.copy(
@@ -1169,7 +1195,8 @@ class DetailsViewModel @Inject constructor(
                 playSeason = playTarget?.season ?: latestState.playSeason,
                 playEpisode = playTarget?.episode ?: latestState.playEpisode,
                 playLabel = playTarget?.label ?: latestState.playLabel,
-                playPositionMs = playTarget?.positionMs ?: 0L
+                playPositionMs = playTarget?.positionMs ?: 0L,
+                initialEpisodeIndex = newInitialEpisodeIndex
             )
         }
     }
@@ -1179,12 +1206,12 @@ class DetailsViewModel @Inject constructor(
      */
     private suspend fun deriveNextUnwatchedPlayTarget(tmdbId: Int, watchedKeys: Set<String>): PlayTarget? {
         return try {
-            val tvDetails = tmdbApi.getTvDetails(tmdbId, Constants.TMDB_API_KEY)
-            for (seasonNum in 1..tvDetails.numberOfSeasons) {
-                val seasonDetails = runCatching {
-                    tmdbApi.getTvSeason(tmdbId, seasonNum, Constants.TMDB_API_KEY)
-                }.getOrNull() ?: continue
-                val firstUnwatched = seasonDetails.episodes.firstOrNull { episode ->
+            val tvDetails = mediaRepository.getTvDetails(tmdbId) ?: return null
+            val totalSeasons = tvDetails.totalEpisodes ?: 1
+            for (seasonNum in 1..totalSeasons) {
+                val seasonEpisodes = mediaRepository.getSeasonEpisodes(tmdbId, seasonNum)
+                if (seasonEpisodes.isEmpty()) continue
+                val firstUnwatched = seasonEpisodes.firstOrNull { episode ->
                     val key = "show_tmdb:$tmdbId:$seasonNum:${episode.episodeNumber}"
                     !watchedKeys.contains(key)
                 }

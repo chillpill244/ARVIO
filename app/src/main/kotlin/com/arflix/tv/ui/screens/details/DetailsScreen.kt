@@ -358,14 +358,14 @@ fun DetailsScreen(
 
     // Sync episodeIndex with initialEpisodeIndex from ViewModel
     LaunchedEffect(uiState.initialEpisodeIndex, uiState.episodes) {
-        if (uiState.initialEpisodeIndex > 0 && uiState.episodes.isNotEmpty()) {
+        if (uiState.initialEpisodeIndex >= 0 && uiState.episodes.isNotEmpty()) {
             episodeIndex = uiState.initialEpisodeIndex
         }
     }
 
     // Sync seasonIndex with initialSeasonIndex from ViewModel
     LaunchedEffect(uiState.initialSeasonIndex) {
-        if (uiState.initialSeasonIndex > 0) {
+        if (uiState.initialSeasonIndex >= 0) {
             seasonIndex = uiState.initialSeasonIndex
         }
     }
