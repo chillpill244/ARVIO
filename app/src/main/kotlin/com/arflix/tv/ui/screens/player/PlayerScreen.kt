@@ -5501,7 +5501,14 @@ private fun estimateInitialStartupTimeoutMs(
 
     val sizeBytes = parseSizeToBytes(stream.size)
 
-    if (haystack.contains("4k") || haystack.contains("2160")) {
+    if (
+        com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+            stream.behaviorHints?.filename,
+            stream.source,
+            stream.description,
+            stream.quality
+        ) == "4K"
+    ) {
         timeoutMs = timeoutMs.coerceAtLeast(if (isManualSelection) 14_000L else 7_500L)
     }
     if (haystack.contains("remux") || haystack.contains("dolby vision") || haystack.contains(" dovi")) {
@@ -5588,9 +5595,14 @@ private fun isLikelyHeavyStream(stream: StreamSource?): Boolean {
         }
     }.lowercase()
     val sizeBytes = parseSizeToBytes(stream.size)
+    val is4K = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+        stream.behaviorHints?.filename,
+        stream.source,
+        stream.description,
+        stream.quality
+    ) == "4K"
     return sizeBytes >= 20L * 1024 * 1024 * 1024 ||
-        text.contains("4k") ||
-        text.contains("2160") ||
+        is4K ||
         text.contains("remux") ||
         text.contains("dolby vision") ||
         text.contains(" dovi")

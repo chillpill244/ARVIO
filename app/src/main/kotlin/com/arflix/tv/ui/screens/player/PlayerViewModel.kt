@@ -1551,15 +1551,8 @@ class PlayerViewModel @Inject constructor(
 
     private fun isSubtitleDisabledPreference(value: String?): Boolean = isSubtitleLangDisabled(value)
 
-    private fun qualityScore(quality: String): Int {
-        return when {
-            quality.contains("4K", ignoreCase = true) || quality.contains("2160p", ignoreCase = true) -> 4
-            quality.contains("1080p", ignoreCase = true) -> 3
-            quality.contains("720p", ignoreCase = true) -> 2
-            quality.contains("480p", ignoreCase = true) -> 1
-            else -> 0
-        }
-    }
+    private fun qualityScore(quality: String): Int =
+        com.arflix.tv.util.StreamQualityParser.score(quality)
 
     private fun streamSearchText(stream: StreamSource): String {
         return buildString {

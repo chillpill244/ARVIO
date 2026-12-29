@@ -258,15 +258,12 @@ fun StreamSelector(
         }
     }
 
-    // Count stats
+    // Count stats using actual resolved resolution (avoids counting provider names like "4KHDHub" as 4K)
     val count4K = remember(streams) {
-        streams.count {
-            it.quality.contains("4K", ignoreCase = true) ||
-            it.quality.contains("2160p", ignoreCase = true)
-        }
+        streams.count { presentSource(it).resolutionLabel == "4K" }
     }
     val count1080 = remember(streams) {
-        streams.count { it.quality.contains("1080p", ignoreCase = true) }
+        streams.count { presentSource(it).resolutionLabel == "1080p" }
     }
 
     val transitionState = remember { MutableTransitionState(false) }
@@ -831,15 +828,20 @@ fun presentSource(stream: StreamSource): SourcePresentation {
         append(stream.behaviorHints?.filename.orEmpty())
     }
 
+    val detectedResolution = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+        stream.behaviorHints?.filename,
+        stream.source,
+        stream.description,
+        stream.quality
+    )
     val resolutionLabel = when {
-        searchBlob.contains("2160p", true) || searchBlob.contains("4K", true) -> "4K"
-        searchBlob.contains("1080p", true) -> "1080p"
-        searchBlob.contains("720p", true) -> "720p"
+        detectedResolution != null -> detectedResolution
         StreamRegexes.CAM.containsMatchIn(searchBlob) -> "CAM"
         else -> stream.quality.split(" ").firstOrNull()?.take(8) ?: "SD"
     }
     val resolutionScore = when (resolutionLabel) {
         "4K" -> 4
+        "1440p" -> 3
         "1080p" -> 3
         "720p" -> 2
         "CAM" -> 0
@@ -847,7 +849,7 @@ fun presentSource(stream: StreamSource): SourcePresentation {
     }
     val qualityColor = when (resolutionLabel) {
         "4K" -> AccentGold
-        "1080p" -> AccentBlue
+        "1440p", "1080p" -> AccentBlue
         "720p" -> Color(0xFF06B6D4)
         "CAM" -> Color(0xFFEF4444)
         else -> TextSecondary
@@ -1348,19 +1350,20 @@ private fun CompactQualityBadge(stream: StreamSource) {
     }
 
     val quality = stream.quality
-    val is4K = quality.contains("4K", ignoreCase = true) || quality.contains("2160p")
-    val is1080 = quality.contains("1080p")
-    val is720 = quality.contains("720p")
+    val resolvedQuality = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+        stream.behaviorHints?.filename,
+        stream.source,
+        stream.description,
+        stream.quality
+    )
+    val is4K = resolvedQuality == "4K"
+    val is1080 = resolvedQuality == "1080p"
+    val is720 = resolvedQuality == "720p"
     val isHDR = StreamRegexes.HDR.containsMatchIn(searchBlob)
     val isDV = StreamRegexes.DV.containsMatchIn(searchBlob)
     val isIMAX = StreamRegexes.IMAX.containsMatchIn(searchBlob)
 
-    val displayText = when {
-        is4K -> "4K"
-        is1080 -> "1080p"
-        is720 -> "720p"
-        else -> quality.split(" ").firstOrNull()?.take(6) ?: "SD"
-    }
+    val displayText = resolvedQuality ?: quality.split(" ").firstOrNull()?.take(6) ?: "SD"
 
     val color = when {
         is4K -> AccentGold
@@ -1499,15 +1502,8 @@ fun calculateBytes(number: Double, unit: String): Long {
 }
 
 // Helper function to get quality score for sorting (basic, used for display)
-private fun qualityScore(quality: String): Int {
-    return when {
-        quality.contains("4K", ignoreCase = true) || quality.contains("2160p") -> 4
-        quality.contains("1080p", ignoreCase = true) -> 3
-        quality.contains("720p", ignoreCase = true) -> 2
-        quality.contains("480p", ignoreCase = true) -> 1
-        else -> 0
-    }
-}
+private fun qualityScore(quality: String): Int =
+    com.arflix.tv.util.StreamQualityParser.score(quality)
 
 
 fun sortStreams(streams: List<StreamSource>): List<StreamSource> {

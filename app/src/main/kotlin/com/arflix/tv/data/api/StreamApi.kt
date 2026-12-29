@@ -187,24 +187,19 @@ data class StremioStream(
     val sources: List<String>? = null,
     val subtitles: List<StremioSubtitle>? = null
 ) {
-    // Parse quality from title or name
+    // Parse quality from filename/title/description/name without matching provider names like "4KHDHub"
     fun getQuality(): String {
-        // Check all text fields for quality indicators
-        val textsToCheck = listOfNotNull(name, title, description)
-        val combinedText = textsToCheck.joinToString(" ")
+        val detected = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+            behaviorHints?.filename,
+            title,
+            description,
+            name
+        )
+        if (detected != null) return detected
 
-        // Look for specific quality patterns
-        return when {
-            combinedText.contains("2160p", ignoreCase = true) || combinedText.contains("4K", ignoreCase = true) -> "4K"
-            combinedText.contains("1080p", ignoreCase = true) -> "1080p"
-            combinedText.contains("720p", ignoreCase = true) -> "720p"
-            combinedText.contains("480p", ignoreCase = true) -> "480p"
-            else -> {
-                // Fallback: try Torrentio format (second line of title)
-                val titleParts = (title ?: name ?: "").split("\n")
-                titleParts.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "Unknown"
-            }
-        }
+        // Fallback: try Torrentio format (second line of title)
+        val titleParts = (title ?: name ?: "").split("\n")
+        return titleParts.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "Unknown"
     }
 
     fun getSourceName(): String {

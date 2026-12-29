@@ -1127,26 +1127,18 @@ private data class PendingAutoPlayRequest(
     val startPositionMs: Long?
 )
 
-private fun qualityScoreForAutoPlay(quality: String): Int {
-    return when {
-        quality.contains("4K", ignoreCase = true) || quality.contains("2160p", ignoreCase = true) -> 4
-        quality.contains("1080p", ignoreCase = true) -> 3
-        quality.contains("720p", ignoreCase = true) -> 2
-        quality.contains("480p", ignoreCase = true) -> 1
-        else -> 0
-    }
-}
+private fun qualityScoreForAutoPlay(quality: String): Int =
+    com.arflix.tv.util.StreamQualityParser.score(quality)
 
-/** Score quality from ALL stream text (source + quality + addonName) for more accurate detection */
+/** Score quality from stream release metadata (ignoring addon/provider names like "4KHDHub"). */
 private fun qualityScoreForStream(stream: com.arflix.tv.data.model.StreamSource): Int {
-    val combined = listOfNotNull(stream.quality, stream.source, stream.addonName).joinToString(" ")
-    return when {
-        combined.contains("2160p", ignoreCase = true) || DetailsScreenRegexes.FOUR_K_REGEX.containsMatchIn(combined) -> 4
-        combined.contains("1080p", ignoreCase = true) -> 3
-        combined.contains("720p", ignoreCase = true) -> 2
-        combined.contains("480p", ignoreCase = true) -> 1
-        else -> 0 // Truly unknown
-    }
+    val detected = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(
+        stream.behaviorHints?.filename,
+        stream.source,
+        stream.description,
+        stream.quality
+    )
+    return com.arflix.tv.util.StreamQualityParser.score(detected)
 }
 
 private fun minQualityThreshold(value: String): Int {

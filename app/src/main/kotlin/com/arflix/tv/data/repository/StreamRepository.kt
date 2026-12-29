@@ -3004,24 +3004,19 @@ class StreamRepository @Inject constructor(
     // ========== Helpers ==========
 
     private fun getQualityScore(quality: String): Int {
-        return when {
-            quality.contains("4K", ignoreCase = true) ||
-            quality.contains("2160p", ignoreCase = true) -> 100
-            quality.contains("1080p", ignoreCase = true) -> 80
-            quality.contains("720p", ignoreCase = true) -> 60
-            quality.contains("480p", ignoreCase = true) -> 40
+        return when (com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(quality)) {
+            "4K" -> 100
+            "1440p" -> 90
+            "1080p" -> 80
+            "720p" -> 60
+            "480p" -> 40
+            "360p" -> 30
             else -> 20
         }
     }
 
     private fun parseQuality(text: String): String {
-        return when {
-            text.contains("2160p", ignoreCase = true) || text.contains("4K", ignoreCase = true) -> "4K"
-            text.contains("1080p", ignoreCase = true) -> "1080p"
-            text.contains("720p", ignoreCase = true) -> "720p"
-            text.contains("480p", ignoreCase = true) -> "480p"
-            else -> "Unknown"
-        }
+        return com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(text) ?: "Unknown"
     }
 
     fun getAddonHealthBias(addonId: String): Int {

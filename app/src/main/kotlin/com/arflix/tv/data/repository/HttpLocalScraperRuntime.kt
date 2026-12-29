@@ -956,8 +956,7 @@ class HttpLocalScraperRuntime @Inject constructor(
     }
 
     private fun getFourKQuality(str: String): String {
-        val m = Regex("(\\d{3,4})[pP]").find(str)?.groupValues?.get(1)
-        return if (m != null) "${m}p" else "2160p"
+        return com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(str) ?: "Auto"
     }
 
     // Parse a release filename/header into a compact spec for the picker.
@@ -1012,7 +1011,7 @@ class HttpLocalScraperRuntime @Inject constructor(
         )
         val langs = langDefs.filter { it.first.containsMatchIn(name) }.map { it.second }
         val langStr = langs.joinToString("+")
-        return FourKRelease(tags.joinToString(" "), audio.joinToString("/"), langStr, res.ifEmpty { "2160p" })
+        return FourKRelease(tags.joinToString(" "), audio.joinToString("/"), langStr, res.ifEmpty { "Auto" })
     }
 
     private fun parseSizeGb(size: String): Double {
@@ -1021,16 +1020,8 @@ class HttpLocalScraperRuntime @Inject constructor(
         return if (m.groupValues[2].equals("MB", ignoreCase = true)) v / 1024.0 else v
     }
 
-    private fun fourKQualityRank(q: String): Int {
-        val t = q.lowercase(Locale.US)
-        return when {
-            "2160" in t || "4k" in t -> 4
-            "1440" in t -> 3
-            "1080" in t -> 2
-            "720" in t -> 1
-            else -> 0
-        }
-    }
+    private fun fourKQualityRank(q: String): Int =
+        com.arflix.tv.util.StreamQualityParser.score(q)
 
     // Concise title: spec (resolution/source/range/codec) + languages + size. The verbose
     // audio-codec list and server suffix are dropped to stop names overflowing/being trimmed.
@@ -1130,11 +1121,8 @@ class HttpLocalScraperRuntime @Inject constructor(
             val link = el.attr("href").trim()
             if (link.isNotBlank() && (link.contains("drive") || link.contains("download") || link.contains("fsl"))) {
                 val label = el.text().lowercase(Locale.US)
-                val quality = if (label.contains("4k") || label.contains("2160")) "4K"
-                else if (label.contains("1080")) "1080p"
-                else if (label.contains("720")) "720p"
-                else if (label.contains("480")) "480p"
-                else defaultQuality.ifEmpty { "1080p" }
+                val quality = com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(label)
+                    ?: defaultQuality.ifEmpty { "Auto" }
                 
                 out.add(FourKStream(link, quality, "GDFlix", "", "", "", ""))
             }
@@ -2084,7 +2072,7 @@ class HttpLocalScraperRuntime @Inject constructor(
             source = title.ifBlank { provider },
             addonName = "${sanitizeProviderLabel(addon.name)} - $provider",
             addonId = addon.id,
-            quality = normalizeQuality(quality),
+            quality = com.arflix.tv.util.StreamQualityParser.parseResolutionFromCandidates(quality, title, description) ?: "Auto",
             size = "",
             sizeBytes = null,
             url = url,
@@ -2100,16 +2088,7 @@ class HttpLocalScraperRuntime @Inject constructor(
     }
 
     private fun normalizeQuality(value: String): String {
-        val text = value.lowercase(Locale.US)
-        return when {
-            "2160" in text || "4k" in text -> "4K"
-            "1440" in text -> "1440p"
-            "1080" in text -> "1080p"
-            "720" in text -> "720p"
-            "480" in text -> "480p"
-            "360" in text -> "360p"
-            else -> "Auto"
-        }
+        return com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(value) ?: "Auto"
     }
 
     private fun qualityFromText(value: String): String = normalizeQuality(value.ifBlank { "Auto" })
