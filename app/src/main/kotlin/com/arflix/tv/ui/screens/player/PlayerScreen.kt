@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VolumeDown
@@ -362,6 +363,7 @@ fun PlayerScreen(
     val rewindButtonFocusRequester = remember { FocusRequester() }
     val forwardButtonFocusRequester = remember { FocusRequester() }
     val aspectButtonFocusRequester = remember { FocusRequester() }
+    val speedButtonFocusRequester = remember { FocusRequester() }
     val nextEpisodeButtonFocusRequester = remember { FocusRequester() }
     val containerFocusRequester = remember { FocusRequester() }
     val skipIntroFocusRequester = remember { FocusRequester() }
@@ -374,6 +376,11 @@ fun PlayerScreen(
     // Standalone audio-track picker, opened from its own pill (only shown when >1 audio track).
     var showAudioMenu by remember { mutableStateOf(false) }
     var audioMenuIndex by remember { mutableIntStateOf(0) }
+    // Playback speed picker (1x, 1.25x, 1.5x, 2x)
+    val playbackSpeedOptions = remember { listOf(1f, 1.25f, 1.5f, 2f) }
+    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    var showSpeedMenu by remember { mutableStateOf(false) }
+    var speedMenuIndex by remember { mutableIntStateOf(0) }
     var showSourceMenu by remember { mutableStateOf(false) }
     // Post-episode "Up Next" prompt (issue #86). Shown on STATE_ENDED for TV shows:
     // a 10-second countdown lets the user Cancel or immediately Continue. On timeout we
@@ -1660,12 +1667,16 @@ fun PlayerScreen(
         }
     }
 
+    LaunchedEffect(exoPlayer, playbackSpeed) {
+        runCatching { exoPlayer.setPlaybackSpeed(playbackSpeed) }
+    }
+
     // Auto-hide controls and return focus to container.
     // controlsInteractionTick restarts the countdown on every key press while
     // the controls are visible (D-pad navigation/clicks are consumed by the
     // focused buttons and never reach the container's onKeyEvent).
     LaunchedEffect(showControls, isPlaying, isCasting, controlsInteractionTick) {
-        if (showControls && isPlaying && !isCasting && !showSubtitleMenu && !showSourceMenu && !showAudioMenu) {
+        if (showControls && isPlaying && !isCasting && !showSubtitleMenu && !showSourceMenu && !showAudioMenu && !showSpeedMenu) {
             delay(5000)
             showControls = false
             // Return focus to container so it can receive key events
@@ -2040,12 +2051,13 @@ fun PlayerScreen(
             showSourceMenu = false
             showSubtitleMenu = false
             showAudioMenu = false
+            showSpeedMenu = false
         }
     }
 
     // Request focus on the container when not showing controls
-    LaunchedEffect(showControls, showSubtitleMenu, showAudioMenu, showSourceMenu, showNextEpisodePrompt, uiState.error) {
-        if (!showControls && !showSubtitleMenu && !showAudioMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null) {
+    LaunchedEffect(showControls, showSubtitleMenu, showAudioMenu, showSpeedMenu, showSourceMenu, showNextEpisodePrompt, uiState.error) {
+        if (!showControls && !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null) {
             delay(100)
             try {
                 containerFocusRequester.requestFocus()
@@ -2086,6 +2098,15 @@ fun PlayerScreen(
         }
     }
 
+    BackHandler(enabled = showSpeedMenu) {
+        showSpeedMenu = false
+        showControls = true
+        coroutineScope.launch {
+            delay(120)
+            runCatching { speedButtonFocusRequester.requestFocus() }
+        }
+    }
+
     val exitToBack: () -> Unit = {
         if (!playerReleasedAtomic.get() && exitProgressFlushedAtomic.compareAndSet(false, true)) {
             runCatching {
@@ -2109,7 +2130,7 @@ fun PlayerScreen(
     }
 
     BackHandler(
-        enabled = !showSubtitleMenu && !showAudioMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
+        enabled = !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
     ) {
         if (showControls) {
             showControls = false
@@ -2292,7 +2313,7 @@ fun PlayerScreen(
                     }
 
                     if ((event.key == Key.Back || event.key == Key.Escape) &&
-                        !showSubtitleMenu && !showAudioMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
+                        !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
                     ) {
                         if (showControls) {
                             showControls = false
@@ -2373,6 +2394,53 @@ fun PlayerScreen(
                                 coroutineScope.launch {
                                     delay(120)
                                     runCatching { audioButtonFocusRequester.requestFocus() }
+                                }
+                                true
+                            }
+                            else -> true
+                        }
+                    }
+
+                    // Handle playback speed menu
+                    if (showSpeedMenu) {
+                        return@onKeyEvent when (event.key) {
+                            Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
+                                if (event.key == Key.MediaPause) {
+                                    exoPlayer.pause()
+                                } else if (event.key == Key.MediaPlay) {
+                                    exoPlayer.play()
+                                } else {
+                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                }
+                                showControls = true
+                                true
+                            }
+                            Key.DirectionUp -> {
+                                if (speedMenuIndex > 0) speedMenuIndex--
+                                true
+                            }
+                            Key.DirectionDown -> {
+                                if (speedMenuIndex < playbackSpeedOptions.lastIndex) speedMenuIndex++
+                                true
+                            }
+                            Key.Enter, Key.DirectionCenter -> {
+                                playbackSpeedOptions.getOrNull(speedMenuIndex)?.let { speed ->
+                                    playbackSpeed = speed
+                                }
+                                showSpeedMenu = false
+                                showControls = true
+                                coroutineScope.launch {
+                                    delay(150)
+                                    runCatching { speedButtonFocusRequester.requestFocus() }
+                                }
+                                true
+                            }
+                            Key.Back, Key.Escape -> {
+                                showSpeedMenu = false
+                                showControls = true
+                                coroutineScope.launch {
+                                    delay(120)
+                                    runCatching { speedButtonFocusRequester.requestFocus() }
                                 }
                                 true
                             }
@@ -3117,7 +3185,7 @@ fun PlayerScreen(
                     val lastPillFocusRequester = when {
                         hasPipButton -> pipButtonFocusRequester
                         hasNextEpisode -> nextEpisodeButtonFocusRequester
-                        else -> aspectButtonFocusRequester
+                        else -> speedButtonFocusRequester
                     }
                     Row(
                         modifier = Modifier
@@ -3204,6 +3272,24 @@ fun PlayerScreen(
                             focusRequester = aspectButtonFocusRequester,
                             onClick = cycleAspectRatio,
                             onLeftKey = { sourceButtonFocusRequester.requestFocus() },
+                            onRightKey = { speedButtonFocusRequester.requestFocus() },
+                            onUpKey = { trackbarFocusRequester.requestFocus() })
+
+                        // Playback speed picker (1x, 1.25x, 1.5x, 2x)
+                        PlayerPillButton(icon = Icons.Default.Speed, label = formatPlaybackSpeed(playbackSpeed),
+                            compact = isTouchDevice,
+                            hideLabel = hideLabelsInPortrait,
+                            focusRequester = speedButtonFocusRequester,
+                            onClick = {
+                                speedMenuIndex = playbackSpeedOptions.indexOf(playbackSpeed).coerceAtLeast(0)
+                                showSpeedMenu = true
+                                showControls = true
+                                coroutineScope.launch {
+                                    delay(50)
+                                    runCatching { containerFocusRequester.requestFocus() }
+                                }
+                            },
+                            onLeftKey = { aspectButtonFocusRequester.requestFocus() },
                             onRightKey = {
                                 when {
                                     hasNextEpisode -> nextEpisodeButtonFocusRequester.requestFocus()
@@ -3224,7 +3310,7 @@ fun PlayerScreen(
                                     viewModel.recordNextEpisodeTransition(target.season, target.episode)
                                     onPlayNext(target.season, target.episode, selected?.addonId?.takeIf { it.isNotBlank() }, selected?.source?.takeIf { it.isNotBlank() }, selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() })
                                 },
-                                onLeftKey = { aspectButtonFocusRequester.requestFocus() },
+                                onLeftKey = { speedButtonFocusRequester.requestFocus() },
                                 onRightKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else subtitleButtonFocusRequester.requestFocus() },
                                 onUpKey = { trackbarFocusRequester.requestFocus() })
                         }
@@ -3236,7 +3322,7 @@ fun PlayerScreen(
                                 hideLabel = hideLabelsInPortrait,
                                 focusRequester = pipButtonFocusRequester,
                                 onClick = { enterPipMode() },
-                                onLeftKey = { if (hasNextEpisode) nextEpisodeButtonFocusRequester.requestFocus() else aspectButtonFocusRequester.requestFocus() },
+                                onLeftKey = { if (hasNextEpisode) nextEpisodeButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
                                 onRightKey = { subtitleButtonFocusRequester.requestFocus() },
                                 onUpKey = { trackbarFocusRequester.requestFocus() })
                         }
@@ -3259,7 +3345,7 @@ fun PlayerScreen(
                                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                     }
                                 },
-                                onLeftKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else aspectButtonFocusRequester.requestFocus() },
+                                onLeftKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
                                 onRightKey = { subtitleButtonFocusRequester.requestFocus() },
                                 onUpKey = { trackbarFocusRequester.requestFocus() })
                         }
@@ -3297,6 +3383,36 @@ fun PlayerScreen(
                     coroutineScope.launch {
                         delay(150)
                         try { audioButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                    }
+                }
+            )
+        }
+
+        // Playback speed picker (opened from the Speed pill)
+        AnimatedVisibility(
+            visible = showSpeedMenu,
+            enter = fadeIn(androidx.compose.animation.core.tween(150)),
+            exit = fadeOut(androidx.compose.animation.core.tween(200))
+        ) {
+            SpeedMenu(
+                speeds = playbackSpeedOptions,
+                selectedSpeed = playbackSpeed,
+                focusedIndex = speedMenuIndex,
+                onSelectSpeed = { speed ->
+                    playbackSpeed = speed
+                    showSpeedMenu = false
+                    showControls = true
+                    coroutineScope.launch {
+                        delay(150)
+                        runCatching { speedButtonFocusRequester.requestFocus() }
+                    }
+                },
+                onClose = {
+                    showSpeedMenu = false
+                    showControls = true
+                    coroutineScope.launch {
+                        delay(150)
+                        runCatching { speedButtonFocusRequester.requestFocus() }
                     }
                 }
             )
@@ -4882,6 +4998,142 @@ private fun AudioMenu(
                                         .background(Color.White.copy(alpha = 0.06f))
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatPlaybackSpeed(speed: Float): String = when (speed) {
+    1f -> "1x"
+    1.25f -> "1.25x"
+    1.5f -> "1.5x"
+    2f -> "2x"
+    else -> "${speed}x"
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun SpeedMenu(
+    speeds: List<Float>,
+    selectedSpeed: Float,
+    focusedIndex: Int,
+    onSelectSpeed: (Float) -> Unit,
+    onClose: () -> Unit
+) {
+    val isMobile = LocalDeviceType.current.isTouchDevice()
+
+    if (!isMobile) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.6f))
+                .clickable { onClose() },
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(320.dp)
+                    .padding(end = 32.dp)
+                    .background(Color.Black.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp))
+                    .padding(16.dp)
+                    .clickable(enabled = false) {}
+            ) {
+                Text(
+                    text = "Playback Speed",
+                    style = ArflixTypography.sectionTitle.copy(fontSize = 16.sp),
+                    color = Color.White,
+                    modifier = Modifier.padding(bottom = 12.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    speeds.forEachIndexed { index, speed ->
+                        TrackMenuItem(
+                            label = formatPlaybackSpeed(speed),
+                            subtitle = if (speed == 1f) "Normal" else null,
+                            isSelected = speed == selectedSpeed,
+                            isFocused = focusedIndex == index,
+                            onClick = { onSelectSpeed(speed) }
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { onClose() }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(Color(0xFF1A1A1A), RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                    .padding(bottom = 16.dp)
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) {}
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Playback Speed",
+                        style = ArflixTypography.body.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+                        color = Color.White
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() }
+                            ) { onClose() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = stringResource(R.string.close),
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.1f))
+                )
+                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    speeds.forEachIndexed { index, speed ->
+                        MobileTrackItem(
+                            name = formatPlaybackSpeed(speed),
+                            description = if (speed == 1f) "Normal" else null,
+                            isSelected = speed == selectedSpeed,
+                            onClick = { onSelectSpeed(speed) }
+                        )
+                        if (index < speeds.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp)
+                                    .height(1.dp)
+                                    .background(Color.White.copy(alpha = 0.06f))
+                            )
                         }
                     }
                 }
