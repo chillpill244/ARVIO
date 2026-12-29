@@ -23,6 +23,8 @@ import com.arflix.tv.data.repository.StreamRepository
 import com.arflix.tv.data.repository.TraktRepository
 import com.arflix.tv.data.db.DownloadEntity
 import com.arflix.tv.data.repository.DownloadsRepository
+import com.arflix.tv.data.repository.RecentPlaybackSnapshot
+import com.arflix.tv.data.repository.WatchHistoryEntry
 import com.arflix.tv.data.repository.WatchHistoryRepository
 import com.arflix.tv.data.repository.WatchlistRepository
 import com.arflix.tv.util.Constants
@@ -89,6 +91,8 @@ data class DetailsUiState(
     // Initial positions for Continue Watching navigation
     val initialEpisodeIndex: Int = 0,
     val initialSeasonIndex: Int = 0,
+    // Incremented whenever returning from playback should force-sync season/episode selection
+    val selectionSyncNonce: Int = 0,
     // Season progress: Map<seasonNumber, Pair<watchedCount, totalCount>>
     val seasonProgress: Map<Int, Pair<Int, Int>> = emptyMap(),
     val playSeason: Int? = null,
@@ -1099,7 +1103,12 @@ class DetailsViewModel @Inject constructor(
 
     /**
      * Refresh watched badges and continue target when returning from Player.
-     * Uses local caches/history first for near-instant UI updates.
+     *
+     * Phase 1 applies the in-memory playback snapshot and cached watched badges
+     * immediately (<1ms, zero network) — including switching the selected season
+     * when playback advanced across seasons (e.g. S1E5 -> S2E4).
+     * Phase 2 reconciles with backend Trakt/Supabase state without letting a
+     * stale pre-save response revert the freshly returned episode.
      */
     fun refreshAfterPlayerReturn() {
         val tmdbId = currentMediaId
@@ -1109,96 +1118,351 @@ class DetailsViewModel @Inject constructor(
         // but episodes haven't been populated yet. Wait for the episodes coroutine to finish.
         if (_uiState.value.isLoading || !initialLoadComplete) return
         val mediaType = currentMediaType
+        val prefix = "show_tmdb:$tmdbId:"
 
+        // --- Phase 1: Instant local/optimistic update (zero network wait) ---
+        val recentSnapshot = watchHistoryRepository.peekRecentPlaybackSnapshot(mediaType, tmdbId)
+        val cachedProgress = watchHistoryRepository.peekLatestProgress(mediaType, tmdbId)
+        val immediateWatchedKeys = if (mediaType == MediaType.TV) {
+            traktRepository.getWatchedEpisodesFromCache().toMutableSet().apply {
+                if (recentSnapshot?.isWatched == true && recentSnapshot.season != null && recentSnapshot.episode != null) {
+                    add("$prefix${recentSnapshot.season}:${recentSnapshot.episode}")
+                }
+            }
+        } else {
+            emptySet()
+        }
+
+        val immediatePlayTarget: PlayTarget? = deriveImmediatePlayTarget(
+            mediaType = mediaType,
+            tmdbId = tmdbId,
+            recentSnapshot = recentSnapshot,
+            cachedProgress = cachedProgress,
+            watchedKeys = immediateWatchedKeys
+        )
+
+        val currentState = _uiState.value
+        val immediateSeason = if (mediaType == MediaType.TV) {
+            immediatePlayTarget?.season ?: currentState.currentSeason
+        } else {
+            currentState.currentSeason
+        }
+        val switchingSeason = mediaType == MediaType.TV && immediateSeason != currentState.currentSeason
+        val immediateRawEpisodes = if (switchingSeason) {
+            mediaRepository.peekCachedSeasonEpisodes(tmdbId, immediateSeason).orEmpty()
+        } else {
+            currentState.episodes
+        }
+        val immediateEpisodes = if (mediaType == MediaType.TV && immediateRawEpisodes.isNotEmpty()) {
+            decorateEpisodesWithWatched(tmdbId, immediateRawEpisodes, immediateWatchedKeys)
+        } else {
+            immediateRawEpisodes
+        }
+        val immediateProgressMap = if (mediaType == MediaType.TV && immediateEpisodes.isNotEmpty()) {
+            currentState.seasonProgress.toMutableMap().apply {
+                this[immediateSeason] = Pair(immediateEpisodes.count { it.isWatched }, immediateEpisodes.size)
+            }
+        } else {
+            currentState.seasonProgress
+        }
+        val immediateItem = currentState.item?.let { item ->
+            val watched = if (mediaType == MediaType.MOVIE) {
+                recentSnapshot?.isWatched == true || traktRepository.getWatchedMoviesFromCache().contains(tmdbId)
+            } else {
+                immediateWatchedKeys.any { it.startsWith(prefix) } || traktRepository.hasWatchedEpisodes(tmdbId)
+            }
+            item.copy(isWatched = item.isWatched || watched)
+        }
+        val immediateEpisodeIndex = resolveTargetEpisodeIndex(
+            episodes = immediateEpisodes,
+            currentSeason = immediateSeason,
+            targetSeason = immediatePlayTarget?.season,
+            targetEpisode = immediatePlayTarget?.episode,
+            fallbackIndex = if (switchingSeason) 0 else currentState.initialEpisodeIndex
+        )
+        val shouldSyncSelection = immediatePlayTarget != null || switchingSeason
+
+        _uiState.value = currentState.copy(
+            item = immediateItem ?: currentState.item,
+            currentSeason = immediateSeason,
+            totalSeasons = if (mediaType == MediaType.TV) maxOf(currentState.totalSeasons, immediateSeason) else currentState.totalSeasons,
+            episodes = if (immediateEpisodes.isNotEmpty()) immediateEpisodes else currentState.episodes,
+            seasonProgress = immediateProgressMap,
+            playSeason = immediatePlayTarget?.season ?: currentState.playSeason,
+            playEpisode = immediatePlayTarget?.episode ?: currentState.playEpisode,
+            playLabel = immediatePlayTarget?.label ?: currentState.playLabel,
+            playPositionMs = immediatePlayTarget?.positionMs ?: currentState.playPositionMs,
+            initialSeasonIndex = if (mediaType == MediaType.TV && immediateSeason > 0) {
+                (immediateSeason - 1).coerceAtLeast(0)
+            } else {
+                currentState.initialSeasonIndex
+            },
+            initialEpisodeIndex = immediateEpisodeIndex,
+            selectionSyncNonce = if (shouldSyncSelection) currentState.selectionSyncNonce + 1 else currentState.selectionSyncNonce
+        )
+
+        // --- Phase 2: Load missing target-season episodes & reconcile with backend ---
         viewModelScope.launch {
-            // Force-refresh watched episodes from backend (not just in-memory cache)
-            // to pick up episodes marked watched during playback.
-            val watchedKeys = if (mediaType == MediaType.TV) {
-                runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }
-                    .getOrDefault(traktRepository.getWatchedEpisodesFromCache())
+            val loadedTargetSeasonEpisodes = if (mediaType == MediaType.TV && switchingSeason && immediateEpisodes.isEmpty()) {
+                runCatching { mediaRepository.getSeasonEpisodes(tmdbId, immediateSeason) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            if (loadedTargetSeasonEpisodes.isNotEmpty()) {
+                val decorated = decorateEpisodesWithWatched(tmdbId, loadedTargetSeasonEpisodes, immediateWatchedKeys)
+                val targetEpIdx = resolveTargetEpisodeIndex(
+                    episodes = decorated,
+                    currentSeason = immediateSeason,
+                    targetSeason = immediatePlayTarget?.season,
+                    targetEpisode = immediatePlayTarget?.episode,
+                    fallbackIndex = 0
+                )
+                val latestBeforeBackend = _uiState.value
+                val updatedProgress = latestBeforeBackend.seasonProgress.toMutableMap().apply {
+                    this[immediateSeason] = Pair(decorated.count { it.isWatched }, decorated.size)
+                }
+                _uiState.value = latestBeforeBackend.copy(
+                    currentSeason = immediateSeason,
+                    totalSeasons = maxOf(latestBeforeBackend.totalSeasons, immediateSeason),
+                    episodes = decorated,
+                    seasonProgress = updatedProgress,
+                    initialSeasonIndex = (immediateSeason - 1).coerceAtLeast(0),
+                    initialEpisodeIndex = targetEpIdx,
+                    selectionSyncNonce = latestBeforeBackend.selectionSyncNonce + 1
+                )
+            }
+
+            val (backendWatchedKeys, quickResume) = kotlinx.coroutines.coroutineScope {
+                val watchedDeferred = async {
+                    if (mediaType == MediaType.TV) {
+                        runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }
+                            .getOrDefault(emptySet())
+                    } else {
+                        emptySet()
+                    }
+                }
+                val resumeDeferred = async {
+                    fetchResumeInfoFromHistoryOnly(tmdbId, mediaType)
+                }
+                watchedDeferred.await() to resumeDeferred.await()
+            }
+
+            val mergedWatchedKeys = if (mediaType == MediaType.TV) {
+                immediateWatchedKeys + backendWatchedKeys
             } else {
                 emptySet()
             }
 
-            // Build all updates in one shot to avoid partial state writes
-            val currentState = _uiState.value
-
-            // 1. Update main item watched status
-            val updatedItem = currentState.item?.let { currentItem ->
+            val latestForEpisodes = _uiState.value
+            val updatedItem = latestForEpisodes.item?.let { currentItem ->
                 val watched = if (mediaType == MediaType.MOVIE) {
-                    traktRepository.isMovieWatched(tmdbId)
+                    recentSnapshot?.isWatched == true || traktRepository.isMovieWatched(tmdbId)
                 } else {
                     traktRepository.hasWatchedEpisodes(tmdbId) ||
-                        watchedKeys.any { it.startsWith("show_tmdb:$tmdbId:") }
+                        mergedWatchedKeys.any { it.startsWith(prefix) }
                 }
                 currentItem.copy(isWatched = watched)
             }
 
-            // 2. Update episode watched badges and season progress
-            // Read the LATEST state for episodes — the snapshot captured above may be stale
-            // if loadDetails() child coroutines populated episodes after we started.
-            val latestForEpisodes = _uiState.value
-            var updatedEpisodes = latestForEpisodes.episodes
-            var updatedProgress = latestForEpisodes.seasonProgress
-            if (mediaType == MediaType.TV && latestForEpisodes.episodes.isNotEmpty()) {
-                val prefix = "show_tmdb:$tmdbId:"
-                if (watchedKeys.any { it.startsWith(prefix) }) {
-                    updatedEpisodes = latestForEpisodes.episodes.map { ep ->
-                        val key = "show_tmdb:$tmdbId:${ep.seasonNumber}:${ep.episodeNumber}"
-                        ep.copy(isWatched = ep.isWatched || watchedKeys.contains(key))
-                    }
-                    val season = latestForEpisodes.currentSeason
-                    val progress = latestForEpisodes.seasonProgress.toMutableMap()
-                    progress[season] = Pair(updatedEpisodes.count { it.isWatched }, updatedEpisodes.size)
-                    updatedProgress = progress
-                }
-            }
-
-            // 3. Re-derive play target: try resume info first, then next unwatched episode
-            val quickResume = fetchResumeInfoFromHistoryOnly(tmdbId, mediaType)
-            val playTarget = if (quickResume != null) {
+            // Never let a stale pre-save backend row revert a fresher local playback snapshot.
+            val backendPlayTarget = quickResume?.let {
                 PlayTarget(
-                    season = quickResume.season,
-                    episode = quickResume.episode,
-                    label = quickResume.label,
-                    positionMs = quickResume.positionMs
+                    season = it.season,
+                    episode = it.episode,
+                    label = it.label,
+                    positionMs = it.positionMs
                 )
-            } else if (mediaType == MediaType.TV) {
-                // No resume point (episode was finished) — find the next unwatched episode
-                deriveNextUnwatchedPlayTarget(tmdbId, watchedKeys)
-            } else {
-                null
+            }
+            val keepImmediateTarget = recentSnapshot != null &&
+                immediatePlayTarget != null &&
+                (System.currentTimeMillis() - recentSnapshot.updatedAtMs) < 120_000L &&
+                (
+                    backendPlayTarget == null ||
+                        backendPlayTarget.season != immediatePlayTarget.season ||
+                        backendPlayTarget.episode != immediatePlayTarget.episode
+                    )
+            val resolvedPlayTarget = when {
+                keepImmediateTarget -> immediatePlayTarget
+                backendPlayTarget != null -> backendPlayTarget
+                immediatePlayTarget != null -> immediatePlayTarget
+                mediaType == MediaType.TV -> deriveNextUnwatchedPlayTarget(tmdbId, mergedWatchedKeys)
+                else -> null
             }
 
-            val newInitialEpisodeIndex = if (mediaType == MediaType.TV && updatedEpisodes.isNotEmpty()) {
-                val targetEpisode = playTarget?.episode
-                val targetSeason = playTarget?.season
-                if (targetSeason != null && targetSeason == latestForEpisodes.currentSeason && targetEpisode != null) {
-                    updatedEpisodes.indexOfFirst { it.episodeNumber == targetEpisode }.coerceAtLeast(0)
-                } else {
-                    val nextUnwatched = updatedEpisodes.firstOrNull { !it.isWatched }
-                    if (nextUnwatched != null) updatedEpisodes.indexOf(nextUnwatched) else 0
+            val targetSeason = if (mediaType == MediaType.TV) {
+                resolvedPlayTarget?.season ?: latestForEpisodes.currentSeason
+            } else {
+                latestForEpisodes.currentSeason
+            }
+            val backendNeedsSeasonSwitch = mediaType == MediaType.TV && targetSeason != latestForEpisodes.currentSeason
+            val rawEpisodesForTarget = if (backendNeedsSeasonSwitch) {
+                mediaRepository.peekCachedSeasonEpisodes(tmdbId, targetSeason)
+                    ?: runCatching { mediaRepository.getSeasonEpisodes(tmdbId, targetSeason) }.getOrDefault(emptyList())
+            } else {
+                latestForEpisodes.episodes
+            }
+            val updatedEpisodes = if (mediaType == MediaType.TV && rawEpisodesForTarget.isNotEmpty()) {
+                decorateEpisodesWithWatched(tmdbId, rawEpisodesForTarget, mergedWatchedKeys)
+            } else {
+                latestForEpisodes.episodes
+            }
+            val updatedProgress = if (mediaType == MediaType.TV && updatedEpisodes.isNotEmpty()) {
+                latestForEpisodes.seasonProgress.toMutableMap().apply {
+                    this[targetSeason] = Pair(updatedEpisodes.count { it.isWatched }, updatedEpisodes.size)
                 }
             } else {
-                _uiState.value.initialEpisodeIndex
+                latestForEpisodes.seasonProgress
             }
 
-            // Read latest state to avoid overwriting concurrent updates (e.g. seasonProgress)
+            val newInitialEpisodeIndex = resolveTargetEpisodeIndex(
+                episodes = updatedEpisodes,
+                currentSeason = targetSeason,
+                targetSeason = resolvedPlayTarget?.season,
+                targetEpisode = resolvedPlayTarget?.episode,
+                fallbackIndex = if (backendNeedsSeasonSwitch) 0 else latestForEpisodes.initialEpisodeIndex
+            )
+
             val latestState = _uiState.value
+            val seasonChangedNow = mediaType == MediaType.TV && targetSeason != latestState.currentSeason
+            val episodeChangedNow = newInitialEpisodeIndex != latestState.initialEpisodeIndex
             _uiState.value = latestState.copy(
                 item = updatedItem ?: latestState.item,
-                // Only overwrite episodes if we actually computed watched badges;
-                // otherwise keep the latest (avoids blanking if episodes were populated concurrently)
+                currentSeason = if (mediaType == MediaType.TV && updatedEpisodes.isNotEmpty()) targetSeason else latestState.currentSeason,
+                totalSeasons = if (mediaType == MediaType.TV) maxOf(latestState.totalSeasons, targetSeason) else latestState.totalSeasons,
                 episodes = if (updatedEpisodes.isNotEmpty()) updatedEpisodes else latestState.episodes,
-                // Only update seasonProgress if we actually computed new data; preserve existing otherwise
-                seasonProgress = if (updatedProgress !== latestForEpisodes.seasonProgress) updatedProgress else latestState.seasonProgress,
-                playSeason = playTarget?.season ?: latestState.playSeason,
-                playEpisode = playTarget?.episode ?: latestState.playEpisode,
-                playLabel = playTarget?.label ?: latestState.playLabel,
-                playPositionMs = playTarget?.positionMs ?: 0L,
-                initialEpisodeIndex = newInitialEpisodeIndex
+                seasonProgress = updatedProgress,
+                playSeason = resolvedPlayTarget?.season ?: latestState.playSeason,
+                playEpisode = resolvedPlayTarget?.episode ?: latestState.playEpisode,
+                playLabel = resolvedPlayTarget?.label ?: latestState.playLabel,
+                playPositionMs = resolvedPlayTarget?.positionMs ?: 0L,
+                initialSeasonIndex = if (mediaType == MediaType.TV && updatedEpisodes.isNotEmpty() && targetSeason > 0) {
+                    (targetSeason - 1).coerceAtLeast(0)
+                } else {
+                    latestState.initialSeasonIndex
+                },
+                initialEpisodeIndex = newInitialEpisodeIndex,
+                selectionSyncNonce = if (seasonChangedNow || episodeChangedNow) {
+                    latestState.selectionSyncNonce + 1
+                } else {
+                    latestState.selectionSyncNonce
+                }
             )
         }
+    }
+
+    private fun decorateEpisodesWithWatched(
+        tmdbId: Int,
+        episodes: List<Episode>,
+        watchedKeys: Set<String>
+    ): List<Episode> {
+        val prefix = "show_tmdb:$tmdbId:"
+        if (watchedKeys.none { it.startsWith(prefix) }) return episodes
+        return episodes.map { ep ->
+            val key = "$prefix${ep.seasonNumber}:${ep.episodeNumber}"
+            ep.copy(isWatched = ep.isWatched || watchedKeys.contains(key))
+        }
+    }
+
+    private fun resolveTargetEpisodeIndex(
+        episodes: List<Episode>,
+        currentSeason: Int,
+        targetSeason: Int?,
+        targetEpisode: Int?,
+        fallbackIndex: Int
+    ): Int {
+        if (episodes.isEmpty()) return fallbackIndex
+        if (targetSeason != null && targetSeason == currentSeason && targetEpisode != null) {
+            val idx = episodes.indexOfFirst { it.episodeNumber == targetEpisode }
+            if (idx >= 0) return idx
+        }
+        val nextUnwatched = episodes.indexOfFirst { !it.isWatched }
+        return if (nextUnwatched >= 0) nextUnwatched else 0
+    }
+
+    private fun deriveImmediatePlayTarget(
+        mediaType: MediaType,
+        tmdbId: Int,
+        recentSnapshot: RecentPlaybackSnapshot?,
+        cachedProgress: WatchHistoryEntry?,
+        watchedKeys: Set<String>
+    ): PlayTarget? {
+        if (recentSnapshot != null) {
+            if (mediaType == MediaType.MOVIE) {
+                return if (recentSnapshot.isWatched) {
+                    PlayTarget(label = "Watch Again", positionMs = 0L)
+                } else if (recentSnapshot.positionMs >= 10_000L) {
+                    val timeLabel = formatResumeTime(recentSnapshot.positionMs / 1000L)
+                    PlayTarget(
+                        label = if (timeLabel.isNotBlank()) "Continue at $timeLabel" else "Continue",
+                        positionMs = recentSnapshot.positionMs
+                    )
+                } else {
+                    null
+                }
+            }
+
+            if (recentSnapshot.isWatched && recentSnapshot.nextSeason != null && recentSnapshot.nextEpisode != null) {
+                val ns = recentSnapshot.nextSeason
+                val ne = recentSnapshot.nextEpisode
+                return PlayTarget(
+                    season = ns,
+                    episode = ne,
+                    label = "Continue S${ns}E${ne}",
+                    positionMs = 0L
+                )
+            }
+            if (recentSnapshot.season != null && recentSnapshot.episode != null) {
+                val s = recentSnapshot.season
+                val e = recentSnapshot.episode
+                val label = if (!recentSnapshot.isWatched && recentSnapshot.positionMs >= 10_000L) {
+                    val timeLabel = formatResumeTime(recentSnapshot.positionMs / 1000L)
+                    if (timeLabel.isNotBlank()) "Continue S${s}E${e} at $timeLabel" else "Continue S${s}E${e}"
+                } else {
+                    "Continue S${s}E${e}"
+                }
+                return PlayTarget(
+                    season = s,
+                    episode = e,
+                    label = label,
+                    positionMs = if (recentSnapshot.isWatched) 0L else recentSnapshot.positionMs
+                )
+            }
+        }
+
+        if (cachedProgress != null) {
+            if (mediaType == MediaType.TV && cachedProgress.season != null && cachedProgress.episode != null) {
+                val key = "show_tmdb:$tmdbId:${cachedProgress.season}:${cachedProgress.episode}"
+                if (watchedKeys.contains(key)) return null
+                val posSec = cachedProgress.position_seconds.let { if (it > 86_400L) it / 1000L else it }
+                val label = if (posSec >= 10L) {
+                    val timeLabel = formatResumeTime(posSec)
+                    if (timeLabel.isNotBlank()) {
+                        "Continue S${cachedProgress.season}E${cachedProgress.episode} at $timeLabel"
+                    } else {
+                        "Continue S${cachedProgress.season}E${cachedProgress.episode}"
+                    }
+                } else {
+                    "Continue S${cachedProgress.season}E${cachedProgress.episode}"
+                }
+                return PlayTarget(
+                    season = cachedProgress.season,
+                    episode = cachedProgress.episode,
+                    label = label,
+                    positionMs = posSec * 1000L
+                )
+            } else if (mediaType == MediaType.MOVIE) {
+                val posSec = cachedProgress.position_seconds.let { if (it > 86_400L) it / 1000L else it }
+                if (posSec >= 10L) {
+                    val timeLabel = formatResumeTime(posSec)
+                    return PlayTarget(
+                        label = if (timeLabel.isNotBlank()) "Continue at $timeLabel" else "Continue",
+                        positionMs = posSec * 1000L
+                    )
+                }
+            }
+        }
+        return null
     }
 
     /**

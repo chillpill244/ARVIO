@@ -23,6 +23,7 @@ import com.arflix.tv.data.repository.StreamRepository
 import com.arflix.tv.data.repository.CloudSyncRepository
 import com.arflix.tv.data.repository.LauncherContinueWatchingRepository
 import com.arflix.tv.data.repository.TraktRepository
+import com.arflix.tv.data.repository.RecentPlaybackSnapshot
 import com.arflix.tv.data.repository.WatchHistoryEntry
 import com.arflix.tv.data.repository.WatchHistoryRepository
 import com.arflix.tv.data.db.DownloadStatus
@@ -45,8 +46,10 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -202,6 +205,8 @@ class PlayerViewModel @Inject constructor(
     private var lastIsPlaying: Boolean = false
     private var hasMarkedWatched: Boolean = false
     private var hasManualSubtitleSelection: Boolean = false
+    private var playbackSessionId: Long = 0L
+    private var transitionedToNextEpisode: Boolean = false
 
     // AI subtitle settings (read once per video load)
     private var aiSubtitleEnabled = false
@@ -354,6 +359,14 @@ class PlayerViewModel @Inject constructor(
         lastScrobbleTime = 0
         lastWatchHistorySaveTime = 0
         lastWatchHistorySavedPositionSeconds = -1L
+        transitionedToNextEpisode = false
+        playbackSessionId = watchHistoryRepository.allocatePlaybackSessionId()
+        recordCurrentPlaybackSnapshot(
+            positionMs = startPositionMs ?: 0L,
+            durationMs = 0L,
+            progressPercent = 0,
+            isWatched = false
+        )
         subtitleRefreshJob?.cancel()
         subtitleSelectionJob?.cancel()
         vodAppendJob?.cancel()
@@ -2549,8 +2562,92 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
+    fun recordNextEpisodeTransition(nextSeason: Int, nextEpisode: Int) {
+        if (currentMediaId == 0 || currentMediaType != MediaType.TV) return
+        transitionedToNextEpisode = true
+        val nextSessionId = watchHistoryRepository.allocatePlaybackSessionId()
+        watchHistoryRepository.recordLocalPlaybackSnapshot(
+            RecentPlaybackSnapshot(
+                sessionId = nextSessionId,
+                mediaType = currentMediaType,
+                tmdbId = currentMediaId,
+                season = nextSeason,
+                episode = nextEpisode,
+                positionMs = 0L,
+                durationMs = 0L,
+                progressPercent = 0,
+                isWatched = false
+            )
+        )
+    }
+
+    private fun recordCurrentPlaybackSnapshot(
+        positionMs: Long,
+        durationMs: Long,
+        progressPercent: Int,
+        isWatched: Boolean
+    ) {
+        if (currentMediaId == 0 || transitionedToNextEpisode) return
+        val nextTarget = _uiState.value.nextEpisodeTarget
+        val nextSeason = if (currentMediaType == MediaType.TV) nextTarget?.season ?: currentSeason else null
+        val nextEpisode = if (currentMediaType == MediaType.TV) nextTarget?.episode ?: currentEpisode?.plus(1) else null
+        watchHistoryRepository.recordLocalPlaybackSnapshot(
+            RecentPlaybackSnapshot(
+                sessionId = playbackSessionId,
+                mediaType = currentMediaType,
+                tmdbId = currentMediaId,
+                season = currentSeason,
+                episode = currentEpisode,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+                progressPercent = progressPercent.coerceIn(0, 100),
+                isWatched = isWatched,
+                nextSeason = nextSeason,
+                nextEpisode = nextEpisode
+            )
+        )
+    }
+
+    /**
+     * Immediately records playback state in memory and dispatches persistence on an
+     * application-lifetime IO scope so popping PlayerScreen never cancels the final save.
+     */
+    fun flushProgressOnExit(position: Long, duration: Long, progressPercent: Int, playbackState: Int) {
+        if (currentMediaId == 0) return
+        val isWatched = hasMarkedWatched ||
+            playbackState == Player.STATE_ENDED ||
+            progressPercent >= Constants.WATCHED_THRESHOLD
+        recordCurrentPlaybackSnapshot(
+            positionMs = position,
+            durationMs = duration,
+            progressPercent = progressPercent,
+            isWatched = isWatched
+        )
+        if (duration <= 0L) return
+        progressSaveJob?.cancel()
+        val scope = exitPersistenceScope
+        persistProgressAsync(
+            scope = scope,
+            position = position,
+            duration = duration,
+            progressPercent = progressPercent,
+            isPlaying = false,
+            playbackState = playbackState
+        )
+    }
+
     fun saveProgress(position: Long, duration: Long, progressPercent: Int, isPlaying: Boolean, playbackState: Int) {
         if (duration <= 0) return
+
+        val isWatchedNow = hasMarkedWatched ||
+            playbackState == Player.STATE_ENDED ||
+            progressPercent >= Constants.WATCHED_THRESHOLD
+        recordCurrentPlaybackSnapshot(
+            positionMs = position,
+            durationMs = duration,
+            progressPercent = progressPercent,
+            isWatched = isWatchedNow
+        )
 
         // On pause/stop, always save (cancel any in-flight periodic save).
         // During playback, skip if a previous save is still running (debounce).
@@ -2559,7 +2656,36 @@ class PlayerViewModel @Inject constructor(
         } else if (progressSaveJob?.isActive == true) {
             return
         }
-        progressSaveJob = viewModelScope.launch(Dispatchers.IO) {
+        persistProgressAsync(
+            scope = viewModelScope,
+            position = position,
+            duration = duration,
+            progressPercent = progressPercent,
+            isPlaying = isPlaying,
+            playbackState = playbackState
+        )
+    }
+
+    private fun persistProgressAsync(
+        scope: CoroutineScope,
+        position: Long,
+        duration: Long,
+        progressPercent: Int,
+        isPlaying: Boolean,
+        playbackState: Int
+    ) {
+        val snapshotMediaType = currentMediaType
+        val snapshotMediaId = currentMediaId
+        val snapshotTitle = currentTitle
+        val snapshotItemTitle = currentItemTitle
+        val snapshotPoster = currentPoster
+        val snapshotBackdrop = currentBackdrop
+        val snapshotSeason = currentSeason
+        val snapshotEpisode = currentEpisode
+        val snapshotEpisodeTitle = currentEpisodeTitle
+        val snapshotSelectedStream = _uiState.value.selectedStream
+        val snapshotNextTarget = _uiState.value.nextEpisodeTarget
+        progressSaveJob = scope.launch(Dispatchers.IO) {
             val currentTime = System.currentTimeMillis()
             val progressFraction = (progressPercent / 100f).coerceIn(0f, 1f)
 
@@ -2618,23 +2744,23 @@ class PlayerViewModel @Inject constructor(
             val shouldPersistWatchHistory = !isPlaying ||
                 currentTime - lastWatchHistorySaveTime >= WATCH_HISTORY_UPDATE_INTERVAL_MS ||
                 hasSeekJump
-            if (currentMediaId != 0 && shouldPersistWatchHistory && !isAtWatchedThreshold) {
+                if (currentMediaId != 0 && shouldPersistWatchHistory && !isAtWatchedThreshold) {
                 lastWatchHistorySaveTime = currentTime
                 lastWatchHistorySavedPositionSeconds = positionSeconds
-                val selectedStream = _uiState.value.selectedStream
+                val selectedStream = snapshotSelectedStream
                 val shouldPersistStreamAffinity = positionSeconds >= 30L
                 val streamKey = if (shouldPersistStreamAffinity) buildStreamKey(selectedStream) else null
                 val streamAddonId = if (shouldPersistStreamAffinity) selectedStream?.addonId?.takeIf { it.isNotBlank() } else null
                 val streamTitle = if (shouldPersistStreamAffinity) selectedStream?.source?.take(200)?.takeIf { it.isNotBlank() } else null
                 watchHistoryRepository.saveProgress(
-                    mediaType = currentMediaType,
-                    tmdbId = currentMediaId,
-                    title = currentTitle,
-                    poster = currentPoster,
-                    backdrop = currentBackdrop,
-                    season = currentSeason,
-                    episode = currentEpisode,
-                    episodeTitle = currentEpisodeTitle,
+                    mediaType = snapshotMediaType,
+                    tmdbId = snapshotMediaId,
+                    title = snapshotTitle,
+                    poster = snapshotPoster,
+                    backdrop = snapshotBackdrop,
+                    season = snapshotSeason,
+                    episode = snapshotEpisode,
+                    episodeTitle = snapshotEpisodeTitle,
                     progress = progressFraction,
                     duration = durationSeconds,
                     position = positionSeconds,
@@ -2649,14 +2775,14 @@ class PlayerViewModel @Inject constructor(
                 // from the finished episode leaking into the next-episode's resume label.
                 if (progressPercent < Constants.WATCHED_THRESHOLD) {
                     traktRepository.saveLocalContinueWatching(
-                        mediaType = currentMediaType,
-                        tmdbId = currentMediaId,
-                        title = currentItemTitle.ifEmpty { currentTitle },
-                        posterPath = currentPoster,
-                        backdropPath = currentBackdrop,
-                        season = currentSeason,
-                        episode = currentEpisode,
-                        episodeTitle = currentEpisodeTitle,
+                        mediaType = snapshotMediaType,
+                        tmdbId = snapshotMediaId,
+                        title = snapshotItemTitle.ifEmpty { snapshotTitle },
+                        posterPath = snapshotPoster,
+                        backdropPath = snapshotBackdrop,
+                        season = snapshotSeason,
+                        episode = snapshotEpisode,
+                        episodeTitle = snapshotEpisodeTitle,
                         progress = progressPercent,
                         positionSeconds = positionSeconds,
                         durationSeconds = durationSeconds,
@@ -2680,40 +2806,47 @@ class PlayerViewModel @Inject constructor(
             }
 
             // Mark as watched when playback ends or crosses threshold
-            if (currentMediaId != 0 && !hasMarkedWatched && (playbackState == Player.STATE_ENDED || progressPercent >= Constants.WATCHED_THRESHOLD)) {
+            if (snapshotMediaId != 0 && !hasMarkedWatched && (playbackState == Player.STATE_ENDED || progressPercent >= Constants.WATCHED_THRESHOLD)) {
                 hasMarkedWatched = true
+                var markedWatchedViaTrakt = false
                 try {
-                    traktRepository.scrobbleStop(
-                        mediaType = currentMediaType,
-                        tmdbId = currentMediaId,
+                    val response = traktRepository.scrobbleStop(
+                        mediaType = snapshotMediaType,
+                        tmdbId = snapshotMediaId,
                         progress = progressPercent.toFloat(),
-                        season = currentSeason,
-                        episode = currentEpisode
+                        season = snapshotSeason,
+                        episode = snapshotEpisode
                     )
-                } catch (e: Exception) {
-                    // Scrobble stop failed
+                    markedWatchedViaTrakt = response != null && progressPercent >= Constants.WATCHED_THRESHOLD
+                } catch (_: Exception) {
+                    // Trakt may be disconnected or unreachable; fall back to local/Supabase mark below.
+                }
+                if (!markedWatchedViaTrakt) {
+                    runCatching {
+                        if (snapshotMediaType == MediaType.TV && snapshotSeason != null && snapshotEpisode != null) {
+                            traktRepository.markEpisodeWatchedWithoutTraktSync(snapshotMediaId, snapshotSeason, snapshotEpisode)
+                        } else if (snapshotMediaType == MediaType.MOVIE) {
+                            traktRepository.markMovieWatched(snapshotMediaId)
+                        }
+                    }
                 }
                 try {
-                    val safeSeason = currentSeason
-                    val safeEpisode = currentEpisode
-                    if (currentMediaType == MediaType.TV && safeSeason != null && safeEpisode != null) {
-                        traktRepository.deletePlaybackForEpisode(currentMediaId, safeSeason, safeEpisode)
-                    } else if (currentMediaType == MediaType.MOVIE) {
-                        traktRepository.deletePlaybackForContent(currentMediaId, currentMediaType)
+                    val safeSeason = snapshotSeason
+                    val safeEpisode = snapshotEpisode
+                    if (snapshotMediaType == MediaType.TV && safeSeason != null && safeEpisode != null) {
+                        traktRepository.deletePlaybackForEpisode(snapshotMediaId, safeSeason, safeEpisode)
+                    } else if (snapshotMediaType == MediaType.MOVIE) {
+                        traktRepository.deletePlaybackForContent(snapshotMediaId, snapshotMediaType)
                     }
                     // Clean up Supabase history for the finished episode so its stale
                     // position doesn't resurface as a Continue Watching candidate.
                     // Retry up to 2 times if the delete fails (network flakes).
-                    val deleteType = currentMediaType
-                    val deleteId = currentMediaId
-                    val delS = safeSeason
-                    val delE = safeEpisode
                     for (attempt in 1..2) {
                         try {
-                            if (deleteType == MediaType.TV && delS != null && delE != null) {
-                                watchHistoryRepository.removeFromHistory(deleteId, delS, delE)
-                            } else if (deleteType == MediaType.MOVIE) {
-                                watchHistoryRepository.removeFromHistory(deleteId, null, null)
+                            if (snapshotMediaType == MediaType.TV && safeSeason != null && safeEpisode != null) {
+                                watchHistoryRepository.removeFromHistory(snapshotMediaId, safeSeason, safeEpisode)
+                            } else if (snapshotMediaType == MediaType.MOVIE) {
+                                watchHistoryRepository.removeFromHistory(snapshotMediaId, null, null)
                             }
                             break // Success
                         } catch (_: Exception) {
@@ -2728,24 +2861,25 @@ class PlayerViewModel @Inject constructor(
                 // before the next refresh cycle picks up the server-side changes.
                 runCatching {
                     traktRepository.removeFromContinueWatchingCache(
-                        currentMediaId, currentSeason, currentEpisode
+                        snapshotMediaId, snapshotSeason, snapshotEpisode
                     )
                 }
 
                 // When a TV episode completes, immediately save the next episode to
                 // local Continue Watching so CW isn't empty between episodes.
-                val cwSeason = currentSeason
-                val cwEpisode = currentEpisode
-                if (currentMediaType == MediaType.TV && cwSeason != null && cwEpisode != null) {
+                val cwSeason = snapshotSeason
+                val cwEpisode = snapshotEpisode
+                if (snapshotMediaType == MediaType.TV && cwSeason != null && cwEpisode != null) {
                     try {
-                        val nextEpisode = cwEpisode + 1
+                        val nextSeason = snapshotNextTarget?.season ?: cwSeason
+                        val nextEpisode = snapshotNextTarget?.episode ?: (cwEpisode + 1)
                         traktRepository.saveLocalContinueWatching(
-                            mediaType = currentMediaType,
-                            tmdbId = currentMediaId,
-                            title = currentItemTitle.ifEmpty { currentTitle },
-                            posterPath = currentPoster,
-                            backdropPath = currentBackdrop,
-                            season = cwSeason,
+                            mediaType = snapshotMediaType,
+                            tmdbId = snapshotMediaId,
+                            title = snapshotItemTitle.ifEmpty { snapshotTitle },
+                            posterPath = snapshotPoster,
+                            backdropPath = snapshotBackdrop,
+                            season = nextSeason,
                             episode = nextEpisode,
                             episodeTitle = null,
                             progress = 3, // meets MIN_PROGRESS_THRESHOLD to avoid filter
@@ -3065,6 +3199,7 @@ class PlayerViewModel @Inject constructor(
     companion object {
         private const val TAG = "PlayerViewModel"
         private const val PLAYBACK_SESSION_KEY = "player_screen"
+        private val exitPersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         /** Known debrid service CDN domains. Reachability checks are skipped for these. */
         private val DEBRID_CDN_DOMAINS = setOf(

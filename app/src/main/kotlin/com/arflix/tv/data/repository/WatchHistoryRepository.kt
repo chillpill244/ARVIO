@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import retrofit2.HttpException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Provider
 import javax.inject.Singleton
@@ -42,6 +43,26 @@ data class WatchHistoryEntry(
 )
 
 /**
+ * Immediate in-memory snapshot of the latest playback session for a title.
+ * Used to update DetailsScreen watched state and selected season/episode on the
+ * first frame when returning from PlayerScreen, without waiting for Supabase or Trakt.
+ */
+data class RecentPlaybackSnapshot(
+    val sessionId: Long,
+    val mediaType: MediaType,
+    val tmdbId: Int,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val progressPercent: Int = 0,
+    val isWatched: Boolean = false,
+    val nextSeason: Int? = null,
+    val nextEpisode: Int? = null,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+/**
  * Repository for syncing watch history with Supabase
  */
 @Singleton
@@ -58,6 +79,49 @@ class WatchHistoryRepository @Inject constructor(
     @Volatile
     private var cachedContinueWatching: List<WatchHistoryEntry> = emptyList()
     private val cachedContinueWatchingByProfile = ConcurrentHashMap<String, List<WatchHistoryEntry>>()
+    private val recentPlaybackSnapshotsByProfile = ConcurrentHashMap<String, ConcurrentHashMap<String, RecentPlaybackSnapshot>>()
+    private val nextPlaybackSessionId = AtomicLong(0L)
+
+    fun allocatePlaybackSessionId(): Long = nextPlaybackSessionId.incrementAndGet()
+
+    private fun snapshotKey(mediaType: MediaType, tmdbId: Int): String = "${mediaType.name}:$tmdbId"
+
+    /**
+     * Records the latest playback snapshot synchronously in memory.
+     * Uses [RecentPlaybackSnapshot.sessionId] so an older PlayerScreen's onDispose
+     * can never overwrite a newer Next Episode session.
+     */
+    fun recordLocalPlaybackSnapshot(snapshot: RecentPlaybackSnapshot) {
+        if (snapshot.tmdbId <= 0) return
+        val profileId = currentProfileId()
+        val profileMap = recentPlaybackSnapshotsByProfile.getOrPut(profileId) { ConcurrentHashMap() }
+        val key = snapshotKey(snapshot.mediaType, snapshot.tmdbId)
+        profileMap.compute(key) { _, existing ->
+            when {
+                existing == null -> snapshot
+                snapshot.sessionId > existing.sessionId -> snapshot
+                snapshot.sessionId == existing.sessionId && snapshot.updatedAtMs >= existing.updatedAtMs -> snapshot
+                else -> existing
+            }
+        }
+    }
+
+    fun peekRecentPlaybackSnapshot(mediaType: MediaType, tmdbId: Int): RecentPlaybackSnapshot? {
+        if (tmdbId <= 0) return null
+        val profileId = currentProfileId()
+        return recentPlaybackSnapshotsByProfile[profileId]?.get(snapshotKey(mediaType, tmdbId))
+    }
+
+    fun peekLatestProgress(mediaType: MediaType, tmdbId: Int): WatchHistoryEntry? {
+        val profileId = currentProfileId()
+        val mediaTypeKey = if (mediaType == MediaType.MOVIE) "movie" else "tv"
+        return cachedContinueWatchingByProfile[profileId]
+            .orEmpty()
+            .filter { it.media_type == mediaTypeKey && it.show_tmdb_id == tmdbId && isEntryInProgress(it) }
+            .maxByOrNull { entry ->
+                parseEpoch(entry.updated_at).coerceAtLeast(parseEpoch(entry.paused_at))
+            }
+    }
     private val cachedWatchHistoryByProfile = ConcurrentHashMap<String, List<WatchHistoryEntry>>()
 
     private fun currentProfileId(): String = profileManager.getProfileIdSync().ifBlank { "default" }
@@ -149,6 +213,28 @@ class WatchHistoryRepository @Inject constructor(
                 stream_title = streamTitle
             )
 
+        // Optimistically update in-memory cache immediately so DetailsScreen/Home
+        // see the latest season/episode and position without waiting on Supabase.
+        val profileId = currentProfileId()
+        val nowIso = Instant.now().toString()
+        val cachedEntry = entry.copy(
+            paused_at = nowIso,
+            updated_at = nowIso
+        )
+        val profileCache = cachedContinueWatchingByProfile[profileId].orEmpty()
+        cachedContinueWatching = if (isEntryInProgress(cachedEntry)) {
+            listOf(cachedEntry) + profileCache.filterNot { existing ->
+                existing.media_type == cachedEntry.media_type &&
+                    existing.show_tmdb_id == cachedEntry.show_tmdb_id
+            }
+        } else {
+            profileCache.filterNot { existing ->
+                existing.media_type == cachedEntry.media_type &&
+                    existing.show_tmdb_id == cachedEntry.show_tmdb_id
+            }
+        }
+        cachedContinueWatchingByProfile[profileId] = cachedContinueWatching
+
         // Upsert - update if exists, insert if not.
         // Retry without stream_* fields if the Supabase schema hasn't been migrated yet.
         var saved = false
@@ -172,25 +258,6 @@ class WatchHistoryRepository @Inject constructor(
         // watch_history realtime event (which fires back to our own device) doesn't
         // trigger a redundant Home Continue Watching refresh. See issue #91 fix.
         if (saved) {
-            val profileId = currentProfileId()
-            val nowIso = Instant.now().toString()
-            val cachedEntry = entry.copy(
-                paused_at = nowIso,
-                updated_at = nowIso
-            )
-            val profileCache = cachedContinueWatchingByProfile[profileId].orEmpty()
-            cachedContinueWatching = if (isEntryInProgress(cachedEntry)) {
-                listOf(cachedEntry) + profileCache.filterNot { existing ->
-                    existing.media_type == cachedEntry.media_type &&
-                        existing.show_tmdb_id == cachedEntry.show_tmdb_id
-                }
-            } else {
-                profileCache.filterNot { existing ->
-                    existing.media_type == cachedEntry.media_type &&
-                        existing.show_tmdb_id == cachedEntry.show_tmdb_id
-                }
-            }
-            cachedContinueWatchingByProfile[profileId] = cachedContinueWatching
             runCatching { realtimeSyncManagerProvider.get().markLocalWatchHistoryWrite() }
         }
     }
@@ -381,6 +448,7 @@ class WatchHistoryRepository @Inject constructor(
         cachedWatchHistory = emptyList()
         cachedContinueWatchingByProfile.clear()
         cachedWatchHistoryByProfile.clear()
+        recentPlaybackSnapshotsByProfile.clear()
     }
 
     private suspend fun <T> executeSupabaseCall(

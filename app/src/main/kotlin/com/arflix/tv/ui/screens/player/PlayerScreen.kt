@@ -487,6 +487,7 @@ fun PlayerScreen(
     // AtomicBoolean gives cross-thread visibility; Compose state drives recomposition.
     val playerReleasedAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var playerReleased by remember { mutableStateOf(false) }
+    val exitProgressFlushedAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     LaunchedEffect(playerReleased) {
         viewModel.setPlaybackActive(!playerReleased)
     }
@@ -1968,22 +1969,23 @@ fun PlayerScreen(
             playerReleasedAtomic.set(true)
             playerReleased = true
             viewModel.setPlaybackActive(false)
-            runCatching {
-                val safeDuration = exoPlayer.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
-                val safeProgressPercent = if (safeDuration > 0L) {
-                    ((exoPlayer.currentPosition.toDouble() / safeDuration.toDouble()) * 100.0)
-                        .toInt()
-                        .coerceIn(0, 100)
-                } else {
-                    0
+            if (exitProgressFlushedAtomic.compareAndSet(false, true)) {
+                runCatching {
+                    val safeDuration = exoPlayer.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+                    val safeProgressPercent = if (safeDuration > 0L) {
+                        ((exoPlayer.currentPosition.toDouble() / safeDuration.toDouble()) * 100.0)
+                            .toInt()
+                            .coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    viewModel.flushProgressOnExit(
+                        exoPlayer.currentPosition,
+                        safeDuration,
+                        safeProgressPercent,
+                        playbackState = exoPlayer.playbackState
+                    )
                 }
-                viewModel.saveProgress(
-                    exoPlayer.currentPosition,
-                    safeDuration,
-                    safeProgressPercent,
-                    isPlaying = exoPlayer.isPlaying,
-                    playbackState = exoPlayer.playbackState
-                )
             }
             runCatching { exoPlayer.release() }
             // Restore the system stream volume if the player left it at zero.
@@ -2084,13 +2086,35 @@ fun PlayerScreen(
         }
     }
 
+    val exitToBack: () -> Unit = {
+        if (!playerReleasedAtomic.get() && exitProgressFlushedAtomic.compareAndSet(false, true)) {
+            runCatching {
+                val safeDuration = exoPlayer.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+                val safeProgressPercent = if (safeDuration > 0L) {
+                    ((exoPlayer.currentPosition.toDouble() / safeDuration.toDouble()) * 100.0)
+                        .toInt()
+                        .coerceIn(0, 100)
+                } else {
+                    0
+                }
+                viewModel.flushProgressOnExit(
+                    exoPlayer.currentPosition,
+                    safeDuration,
+                    safeProgressPercent,
+                    playbackState = exoPlayer.playbackState
+                )
+            }
+        }
+        onBack()
+    }
+
     BackHandler(
         enabled = !showSubtitleMenu && !showAudioMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
     ) {
         if (showControls) {
             showControls = false
         } else {
-            onBack()
+            exitToBack()
         }
     }
 
@@ -2184,7 +2208,7 @@ fun PlayerScreen(
                         }
                         Key.MediaStop -> {
                             exoPlayer.pause()
-                            onBack()
+                            exitToBack()
                             return@onKeyEvent true
                         }
                         Key.MediaRewind -> {
@@ -2203,6 +2227,7 @@ fun PlayerScreen(
                             val nextTarget = uiState.nextEpisodeTarget
                             if (mediaType == MediaType.TV && nextTarget != null) {
                                 val selected = uiState.selectedStream
+                                viewModel.recordNextEpisodeTransition(nextTarget.season, nextTarget.episode)
                                 onPlayNext(
                                     nextTarget.season,
                                     nextTarget.episode,
@@ -2217,6 +2242,7 @@ fun PlayerScreen(
                             // Jump to previous episode for TV series. Movies: no-op.
                             if (mediaType == MediaType.TV && seasonNumber != null && episodeNumber != null && episodeNumber > 1) {
                                 val selected = uiState.selectedStream
+                                viewModel.recordNextEpisodeTransition(seasonNumber, episodeNumber - 1)
                                 onPlayNext(
                                     seasonNumber,
                                     episodeNumber - 1,
@@ -2243,6 +2269,7 @@ fun PlayerScreen(
                             Key.Enter, Key.DirectionCenter -> {
                                 showNextEpisodePrompt = false
                                 if (nextEpisodePromptButton == 0) {
+                                    viewModel.recordNextEpisodeTransition(pendingNextSeason, pendingNextEpisode)
                                     onPlayNext(
                                         pendingNextSeason,
                                         pendingNextEpisode,
@@ -2746,6 +2773,7 @@ fun PlayerScreen(
                 onNextEpisode = {
                     val target = uiState.nextEpisodeTarget ?: return@SkipIntroButton
                     val selected = uiState.selectedStream
+                    viewModel.recordNextEpisodeTransition(target.season, target.episode)
                     onPlayNext(target.season, target.episode, selected?.addonId?.takeIf { it.isNotBlank() }, selected?.source?.takeIf { it.isNotBlank() }, selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() })
                 },
                 focusRequester = skipIntroFocusRequester,
@@ -3193,6 +3221,7 @@ fun PlayerScreen(
                                 onClick = {
                                     val target = uiState.nextEpisodeTarget ?: return@PlayerPillButton
                                     val selected = uiState.selectedStream
+                                    viewModel.recordNextEpisodeTransition(target.season, target.episode)
                                     onPlayNext(target.season, target.episode, selected?.addonId?.takeIf { it.isNotBlank() }, selected?.source?.takeIf { it.isNotBlank() }, selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() })
                                 },
                                 onLeftKey = { aspectButtonFocusRequester.requestFocus() },
@@ -3396,6 +3425,7 @@ fun PlayerScreen(
             onFocusedButtonChange = { nextEpisodePromptButton = it },
             onPlayNext = {
                 showNextEpisodePrompt = false
+                viewModel.recordNextEpisodeTransition(pendingNextSeason, pendingNextEpisode)
                 onPlayNext(
                     pendingNextSeason,
                     pendingNextEpisode,
