@@ -208,6 +208,12 @@ fun TvScreen(
     var selectedChannelId by rememberSaveable { mutableStateOf<String?>(null) }
     var playingChannelId by rememberSaveable { mutableStateOf<String?>(null) }
     KeepScreenOn(active = playingChannelId != null)
+    LaunchedEffect(playingChannelId) {
+        viewModel.setLiveTvPlaybackActive(playingChannelId != null, sessionKey = "tv_screen")
+    }
+    DisposableEffect(Unit) {
+        onDispose { viewModel.setLiveTvPlaybackActive(false, sessionKey = "tv_screen") }
+    }
     var showGroupContextMenu by remember { mutableStateOf(false) }
     // Track if user has explicitly clicked to play (prevents auto-play)
     var userHasClickedPlay by remember { mutableStateOf(false) }

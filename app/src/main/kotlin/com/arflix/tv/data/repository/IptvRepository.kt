@@ -21,7 +21,9 @@ import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import com.google.gson.stream.JsonReader
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
@@ -32,6 +34,7 @@ import okhttp3.Callback
 import okhttp3.Response
 import java.io.IOException
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -183,8 +186,41 @@ class IptvRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val okHttpClient: OkHttpClient,
     private val profileManager: ProfileManager,
-    private val invalidationBus: CloudSyncInvalidationBus
+    private val invalidationBus: CloudSyncInvalidationBus,
+    private val playbackPriorityController: PlaybackPriorityController
 ) {
+    val isPlaybackActiveNow: Boolean
+        get() = playbackPriorityController.isPlaybackActiveNow
+
+    val playbackActiveFlow: StateFlow<Boolean>
+        get() = playbackPriorityController.isPlaybackActive
+
+    private fun <T> withBackgroundCall(
+        request: Request,
+        client: OkHttpClient = iptvHttpClient,
+        backgroundPriority: Boolean,
+        block: (Response) -> T
+    ): T {
+        if (!backgroundPriority) {
+            return client.newCall(request).execute().use(block)
+        }
+        playbackPriorityController.ensurePlaybackIdle()
+        val call = client.newCall(request)
+        val unregister = playbackPriorityController.registerCancelAction { call.cancel() }
+        try {
+            return call.execute().use { response ->
+                playbackPriorityController.ensurePlaybackIdle()
+                block(response)
+            }
+        } catch (error: IOException) {
+            if (playbackPriorityController.isPlaybackActiveNow || call.isCanceled()) {
+                throw CancellationException("IPTV background request cancelled to prioritize video playback", error)
+            }
+            throw error
+        } finally {
+            unregister()
+        }
+    }
     private val gson = Gson()
     private val loadMutex = Mutex()
     private val xtreamDataMutex = Mutex()
@@ -1334,9 +1370,11 @@ class IptvRepository @Inject constructor(
         forceEpgReload: Boolean = false,
         allowNetworkEpgFetch: Boolean = false,
         allowBroadShortEpg: Boolean = true,
+        allowDuringPlayback: Boolean = false,
         onProgress: (IptvLoadProgress) -> Unit = {},
         onChannelsReady: suspend (List<IptvChannel>) -> Unit = {}
     ): IptvSnapshot {
+        val backgroundPriority = !allowDuringPlayback
         return withContext(Dispatchers.IO) {
             loadMutex.withLock {
             cleanupStaleEpgTempFiles()
@@ -1358,8 +1396,26 @@ class IptvRepository @Inject constructor(
                 )
             }
 
+            val deferNetworkForPlayback = backgroundPriority && playbackPriorityController.isPlaybackActiveNow
+            val effectiveForcePlaylistReload = forcePlaylistReload && !deferNetworkForPlayback
+            val effectiveAllowNetworkEpgFetch = allowNetworkEpgFetch && !deferNetworkForPlayback
+            val effectiveForceEpgReload = forceEpgReload && !deferNetworkForPlayback
+
             // ── Stalker Portal path ──
             if (config.m3uUrl.isBlank() && config.stalkerPortalUrl.isNotBlank()) {
+                if (deferNetworkForPlayback) {
+                    val existing = cachedChannels
+                    return@withContext IptvSnapshot(
+                        channels = existing,
+                        grouped = if (existing.isNotEmpty()) cachedGroupedChannels.ifEmpty { buildGroupedChannels(existing) } else emptyMap(),
+                        nowNext = emptyMap(),
+                        favoriteGroups = observeFavoriteGroups().first(),
+                        favoriteChannels = observeFavoriteChannels().first(),
+                        hiddenGroups = observeHiddenGroups().first(),
+                        groupOrder = observeGroupOrder().first(),
+                        loadedAt = Instant.now()
+                    )
+                }
                 onProgress(IptvLoadProgress("Connecting to Stalker portal...", 10))
                 val stalker = com.arflix.tv.data.api.StalkerApi(config.stalkerPortalUrl, config.stalkerMacAddress)
                 if (!stalker.handshake()) {
@@ -1401,14 +1457,14 @@ class IptvRepository @Inject constructor(
                 reDeriveCachedNowNext(cachedFromDisk.channels.asSequence().map { it.id }.toSet())
             }
 
-            val channels = if (!forcePlaylistReload && cachedChannels.isNotEmpty()) {
+            val channels = if (!effectiveForcePlaylistReload && (cachedChannels.isNotEmpty() || deferNetworkForPlayback)) {
                 val isFresh = now - cachedPlaylistAt < playlistCacheMs
                 onProgress(
                     IptvLoadProgress(
-                        if (isFresh) {
-                            "Using cached playlist (${cachedChannels.size} channels)"
-                        } else {
-                            "Using cached playlist (${cachedChannels.size} channels, stale)"
+                        when {
+                            deferNetworkForPlayback -> "Deferred playlist update during video playback"
+                            isFresh -> "Using cached playlist (${cachedChannels.size} channels)"
+                            else -> "Using cached playlist (${cachedChannels.size} channels, stale)"
                         },
                         80
                     )
@@ -1419,7 +1475,12 @@ class IptvRepository @Inject constructor(
                     val aggregatedChannels = java.util.Collections.synchronizedList(mutableListOf<IptvChannel>())
                     activePlaylists.map { playlist ->
                         async {
-                            val playlistChannels = fetchChannelsForPlaylistWithRetries(playlist, onProgress, forcePlaylistReload).map { channel ->
+                            val playlistChannels = fetchChannelsForPlaylistWithRetries(
+                                playlist = playlist,
+                                onProgress = onProgress,
+                                forceNetwork = effectiveForcePlaylistReload,
+                                backgroundPriority = backgroundPriority
+                            ).map { channel ->
                                 channel.copy(
                                     id = "${playlist.id}:${channel.id}",
                                     group = channel.group
@@ -1442,7 +1503,7 @@ class IptvRepository @Inject constructor(
             // Publish channels immediately so the UI can show them while EPG loads.
             // Uses cached nowNext if available to paint initial EPG state.
             runCatching { onChannelsReady(channels) }
-            if ((forcePlaylistReload || cachedFromDisk == null) && channels.isNotEmpty()) {
+            if ((effectiveForcePlaylistReload || cachedFromDisk == null) && channels.isNotEmpty()) {
                 val immediateNowNext = reDeriveCachedNowNext(channels.asSequence().map { it.id }.toSet()).orEmpty()
                 writeCache(
                     config = config,
@@ -1452,13 +1513,13 @@ class IptvRepository @Inject constructor(
                 )
             }
 
-            if (allowNetworkEpgFetch) {
-                discoverEmbeddedEpgSourcesIfNeeded(activePlaylists)
+            if (effectiveAllowNetworkEpgFetch) {
+                discoverEmbeddedEpgSourcesIfNeeded(activePlaylists, backgroundPriority = backgroundPriority)
             }
             val epgCandidates = resolveScopedEpgCandidates(config)
             var epgUpdated = false
             val cachedHasPrograms = hasAnyProgramData(cachedNowNext)
-            val shouldUseCachedEpg = !forceEpgReload && (
+            val shouldUseCachedEpg = !effectiveForceEpgReload && (
                 cachedHasPrograms ||
                     (!cachedHasPrograms && now - cachedEpgAt < epgEmptyRetryMs)
                 )
@@ -1468,7 +1529,7 @@ class IptvRepository @Inject constructor(
             val xtreamProviderGroups = groupXtreamChannelsByCredentials(config, channels)
             val hasXtreamChannels = xtreamProviderGroups.isNotEmpty()
             val shouldFetchBroadShortEpg = allowBroadShortEpg || epgCandidates.isEmpty() || channels.size <= 10_000
-            System.err.println("[EPG] loadSnapshot: forceEpgReload=$forceEpgReload shouldUseCachedEpg=$shouldUseCachedEpg cachedHasPrograms=$cachedHasPrograms xtreamProviders=${xtreamProviderGroups.size} hasXtreamChannels=$hasXtreamChannels epgCandidates=${epgCandidates.size} broadShort=$shouldFetchBroadShortEpg")
+            System.err.println("[EPG] loadSnapshot: forceEpgReload=$effectiveForceEpgReload shouldUseCachedEpg=$shouldUseCachedEpg cachedHasPrograms=$cachedHasPrograms xtreamProviders=${xtreamProviderGroups.size} hasXtreamChannels=$hasXtreamChannels epgCandidates=${epgCandidates.size} broadShort=$shouldFetchBroadShortEpg deferForPlayback=$deferNetworkForPlayback")
             val cachedFallbackNowNext = if (channels.size > 10_000) {
                 cachedNowNext
             } else {
@@ -1478,7 +1539,7 @@ class IptvRepository @Inject constructor(
                 onProgress(IptvLoadProgress("Using cached EPG", 92))
                 System.err.println("[EPG] Using cached EPG (${cachedNowNext.size} channels, age=${(now - cachedEpgAt)/1000}s)")
                 cachedFallbackNowNext
-            } else if (!allowNetworkEpgFetch) {
+            } else if (!effectiveAllowNetworkEpgFetch) {
                 if (cachedFallbackNowNext.isNotEmpty()) {
                     onProgress(IptvLoadProgress("Using cached EPG", 92))
                     System.err.println("[EPG] Skipping broad network EPG fetch and using cached fallback (${cachedFallbackNowNext.size} channels)")
@@ -1510,8 +1571,14 @@ class IptvRepository @Inject constructor(
                 if (hasXtreamChannels && shouldFetchBroadShortEpg) {
                     System.err.println("[EPG] Attempting provider-scoped Xtream short EPG (${xtreamProviderGroups.size} providers)")
                     val shortEpgAttempt = runCatching {
-                        fetchXtreamShortEpgForActiveProviders(config, channels, onProgress)
+                        fetchXtreamShortEpgForActiveProviders(
+                            config = config,
+                            channels = channels,
+                            onProgress = onProgress,
+                            backgroundPriority = backgroundPriority
+                        )
                     }
+                    shortEpgAttempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                     if (shortEpgAttempt.isSuccess) {
                         val parsed = shortEpgAttempt.getOrNull()
                         val parsedHasData = parsed != null && hasAnyProgramData(parsed)
@@ -1560,9 +1627,16 @@ class IptvRepository @Inject constructor(
                             // 300 s: some providers (like TX-4K) serve a 100 MB
                             // XMLTV dump that needs 2-3 min on a TV's WiFi.
                             // 90 s was aborting before the file finished.
-                            withTimeoutOrNull(300_000L) { fetchAndParseEpg(epgUrl, candidateChannels) }
+                            withTimeoutOrNull(300_000L) {
+                                fetchAndParseEpg(
+                                    url = epgUrl,
+                                    channels = candidateChannels,
+                                    backgroundPriority = backgroundPriority
+                                )
+                            }
                                 ?: throw java.util.concurrent.TimeoutException("EPG download timed out for ${epgUrl.take(80)}")
                         }
+                        attempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                         if (attempt.isSuccess) {
                             val parsed = attempt.getOrDefault(emptyMap())
                             val parsedHasPrograms = hasAnyProgramData(parsed)
@@ -1618,8 +1692,14 @@ class IptvRepository @Inject constructor(
                                 "backfilling ${missingXtreamChannels.size} missing Xtream channels"
                         )
                         val shortEpgAttempt = runCatching {
-                            fetchXtreamShortEpgForActiveProviders(config, missingXtreamChannels, onProgress)
+                            fetchXtreamShortEpgForActiveProviders(
+                                config = config,
+                                channels = missingXtreamChannels,
+                                onProgress = onProgress,
+                                backgroundPriority = backgroundPriority
+                            )
                         }
+                        shortEpgAttempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                         if (shortEpgAttempt.isSuccess) {
                             val parsed = shortEpgAttempt.getOrNull()
                             if (parsed != null && hasAnyProgramData(parsed)) {
@@ -1646,8 +1726,14 @@ class IptvRepository @Inject constructor(
                 if (!resolved && !shouldFetchBroadShortEpg && hasXtreamChannels) {
                     System.err.println("[EPG] XMLTV did not resolve; falling back to full Xtream guide API")
                     val fullEpgAttempt = runCatching {
-                        fetchXtreamFullEpgForActiveProviders(config, channels, onProgress)
+                        fetchXtreamFullEpgForActiveProviders(
+                            config = config,
+                            channels = channels,
+                            onProgress = onProgress,
+                            backgroundPriority = backgroundPriority
+                        )
                     }
+                    fullEpgAttempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                     if (fullEpgAttempt.isSuccess) {
                         val parsed = fullEpgAttempt.getOrNull()
                         if (parsed != null && hasAnyProgramData(parsed)) {
@@ -1666,8 +1752,14 @@ class IptvRepository @Inject constructor(
                     if (!resolved) {
                         System.err.println("[EPG] Full Xtream fallback did not resolve; falling back to broad Xtream short EPG")
                         val shortEpgAttempt = runCatching {
-                            fetchXtreamShortEpgForActiveProviders(config, channels, onProgress)
+                            fetchXtreamShortEpgForActiveProviders(
+                                config = config,
+                                channels = channels,
+                                onProgress = onProgress,
+                                backgroundPriority = backgroundPriority
+                            )
                         }
+                        shortEpgAttempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                         if (shortEpgAttempt.isSuccess) {
                             val parsed = shortEpgAttempt.getOrNull()
                             if (parsed != null && hasAnyProgramData(parsed)) {
@@ -1733,7 +1825,7 @@ class IptvRepository @Inject constructor(
                 epgWarning = epgWarning,
                 loadedAt = loadedAtInstant
             ).also {
-                if (forcePlaylistReload || forceEpgReload || cachedFromDisk == null || epgUpdated) {
+                if (effectiveForcePlaylistReload || effectiveForceEpgReload || (cachedFromDisk == null && channels.isNotEmpty()) || epgUpdated) {
                     writeCache(
                         config = config,
                         channels = channels,
@@ -2274,12 +2366,14 @@ class IptvRepository @Inject constructor(
     }
 
     private suspend fun fetchFreshChannelsForStartup(config: IptvConfig): Pair<List<IptvChannel>, com.arflix.tv.data.api.StalkerApi?>? {
+        playbackPriorityController.ensurePlaybackIdle()
         val activeLists = activePlaylists(config)
         if (activeLists.isEmpty() && config.stalkerPortalUrl.isBlank()) return null
 
         if (config.m3uUrl.isBlank() && config.stalkerPortalUrl.isNotBlank()) {
             val stalker = com.arflix.tv.data.api.StalkerApi(config.stalkerPortalUrl, config.stalkerMacAddress)
             if (!stalker.handshake()) return null
+            playbackPriorityController.ensurePlaybackIdle()
             stalker.getProfile()
             val channels = stalker.getChannels()
             return if (channels.isNotEmpty()) channels to stalker else null
@@ -2288,7 +2382,11 @@ class IptvRepository @Inject constructor(
         val channels = coroutineScope {
             activeLists.map { playlist ->
                 async {
-                    fetchChannelsForPlaylistWithRetries(playlist, onProgress = {})
+                    fetchChannelsForPlaylistWithRetries(
+                        playlist = playlist,
+                        onProgress = {},
+                        backgroundPriority = true
+                    )
                         .map { channel ->
                             channel.copy(
                                 id = "${playlist.id}:${channel.id}",
@@ -2322,22 +2420,27 @@ class IptvRepository @Inject constructor(
     }
 
     suspend fun prefetchFreshStartupData() {
+        if (playbackPriorityController.isPlaybackActiveNow) return
         if (!startupPrefetchInFlight.compareAndSet(false, true)) return
         try {
             warmupFromCacheOnly()
+            if (playbackPriorityController.isPlaybackActiveNow) return
             val config = observeConfig().first()
             if (!hasAnyConfiguredSource(config)) return
 
             val cached = getMemoryCachedSnapshot() ?: getCachedSnapshotOrNull()
             if (cached == null || cached.channels.isEmpty()) {
+                if (playbackPriorityController.isPlaybackActiveNow) return
                 val fresh = withTimeoutOrNull(25_000L) {
                     fetchFreshChannelsForStartup(config)
                 }
-                if (fresh != null) {
+                if (fresh != null && !playbackPriorityController.isPlaybackActiveNow) {
                     storeStartupChannels(config, fresh.first, fresh.second)
                 }
                 return
             }
+        } catch (error: CancellationException) {
+            if (!playbackPriorityController.isPlaybackActiveNow) throw error
         } finally {
             startupPrefetchInFlight.set(false)
         }
@@ -2669,54 +2772,83 @@ class IptvRepository @Inject constructor(
     private suspend fun fetchChannelsForPlaylistWithRetries(
         playlist: IptvPlaylistEntry,
         onProgress: (IptvLoadProgress) -> Unit,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<IptvChannel> {
         resolveXtreamCredentials(playlist)?.let { creds ->
             onProgress(IptvLoadProgress("Detected Xtream provider. Loading live channels...", 6))
-            runCatching {
+            val attempt = runCatching {
                 withTimeoutOrNull(120_000L) {
-                    fetchXtreamLiveChannels(creds, onProgress, forceNetwork)
+                    fetchXtreamLiveChannels(
+                        creds = creds,
+                        onProgress = onProgress,
+                        forceNetwork = forceNetwork,
+                        backgroundPriority = backgroundPriority
+                    )
                 } ?: throw IllegalStateException("Xtream provider timed out while loading live channels.")
             }
-                .onSuccess { channels ->
-                    if (channels.isNotEmpty()) {
-                        onProgress(IptvLoadProgress("Loaded ${channels.size} live channels from provider API", 95))
-                        return channels
-                    }
+            attempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            attempt.onSuccess { channels ->
+                if (channels.isNotEmpty()) {
+                    onProgress(IptvLoadProgress("Loaded ${channels.size} live channels from provider API", 95))
+                    return channels
                 }
+            }
         }
-        return fetchAndParseM3uWithRetries(playlist.m3uUrl, onProgress, forceNetwork)
+        return fetchAndParseM3uWithRetries(
+            url = playlist.m3uUrl,
+            onProgress = onProgress,
+            forceNetwork = forceNetwork,
+            backgroundPriority = backgroundPriority
+        )
     }
 
     private suspend fun fetchAndParseM3uWithRetries(
         url: String,
         onProgress: (IptvLoadProgress) -> Unit,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<IptvChannel> {
         resolveXtreamCredentials(url)?.let { creds ->
             onProgress(IptvLoadProgress("Detected Xtream provider. Loading live channels...", 6))
-            runCatching {
+            val attempt = runCatching {
                 withTimeoutOrNull(120_000L) {
-                    fetchXtreamLiveChannels(creds, onProgress, forceNetwork)
+                    fetchXtreamLiveChannels(
+                        creds = creds,
+                        onProgress = onProgress,
+                        forceNetwork = forceNetwork,
+                        backgroundPriority = backgroundPriority
+                    )
                 } ?: throw IllegalStateException("Xtream provider timed out while loading live channels.")
             }
-                .onSuccess { channels ->
-                    if (channels.isNotEmpty()) {
-                        onProgress(IptvLoadProgress("Loaded ${channels.size} live channels from provider API", 95))
-                        return channels
-                    }
+            attempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            attempt.onSuccess { channels ->
+                if (channels.isNotEmpty()) {
+                    onProgress(IptvLoadProgress("Loaded ${channels.size} live channels from provider API", 95))
+                    return channels
                 }
+            }
         }
 
         var lastError: Throwable? = null
         val maxAttempts = 2
         repeat(maxAttempts) { attempt ->
+            if (backgroundPriority) {
+                playbackPriorityController.ensurePlaybackIdle()
+            }
             onProgress(IptvLoadProgress("Connecting to playlist (attempt ${attempt + 1}/$maxAttempts)...", 5))
-            runCatching {
+            val result = runCatching {
                 withTimeoutOrNull(90_000L) {
-                    fetchAndParseM3uOnce(url, onProgress, forceNetwork)
+                    fetchAndParseM3uOnce(
+                        url = url,
+                        onProgress = onProgress,
+                        forceNetwork = forceNetwork,
+                        backgroundPriority = backgroundPriority
+                    )
                 } ?: throw IllegalStateException("Playlist loading timed out. Try refreshing or using the provider's Xtream credentials.")
-            }.onSuccess { channels ->
+            }
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            result.onSuccess { channels ->
                 if (channels.isNotEmpty()) return channels
                 lastError = IllegalStateException("Playlist loaded but contains no channels.")
             }.onFailure { error ->
@@ -2885,9 +3017,16 @@ class IptvRepository @Inject constructor(
 
         suspend fun refreshCatalog(
             providerKey: String,
-            creds: XtreamCredentials
+            creds: XtreamCredentials,
+            backgroundPriority: Boolean = false
         ) {
-            loadCatalog(providerKey, creds, allowNetwork = true, forceRefresh = true)
+            loadCatalog(
+                providerKey = providerKey,
+                creds = creds,
+                allowNetwork = true,
+                forceRefresh = true,
+                backgroundPriority = backgroundPriority
+            )
         }
 
         suspend fun prefetchSeriesInfo(
@@ -3203,7 +3342,8 @@ class IptvRepository @Inject constructor(
             providerKey: String,
             creds: XtreamCredentials,
             allowNetwork: Boolean,
-            forceRefresh: Boolean
+            forceRefresh: Boolean,
+            backgroundPriority: Boolean = false
         ): ResolverCatalogIndex {
             // Fast path: check in-memory cache (no lock needed)
             val now = System.currentTimeMillis()
@@ -3227,9 +3367,10 @@ class IptvRepository @Inject constructor(
 
             // Serialize catalog builds — only one thread does the expensive work,
             // others wait and get the result from memory.
-            // Use NonCancellable so a cancelled coroutine doesn't abandon the build
-            // while holding the mutex, leaving catalogMemory empty for everyone.
-            return withContext(kotlinx.coroutines.NonCancellable) { catalogLoadMutex.withLock {
+            // Keep foreground builds NonCancellable so a cancelled UI lookup doesn't
+            // abandon the build, while allowing background warmups to yield immediately
+            // when video playback starts.
+            val lockBlock: suspend () -> ResolverCatalogIndex = { catalogLoadMutex.withLock {
                 // Re-check memory inside lock — another thread may have built it while we waited
                 val afterLockMem = catalogMemory[providerKey]
                 val lockNow = System.currentTimeMillis()
@@ -3256,10 +3397,18 @@ class IptvRepository @Inject constructor(
                     }
                 }
 
+                if (backgroundPriority) {
+                    playbackPriorityController.ensurePlaybackIdle()
+                }
                 System.err.println("[VOD-Resolver] loadCatalog: fetching series list from network...")
                 val fetchStart = System.currentTimeMillis()
                 val entries = withTimeoutOrNull(45_000L) {
-                    val rawList = getXtreamSeriesList(creds, allowNetwork = true, fast = false)
+                    val rawList = getXtreamSeriesList(
+                        creds = creds,
+                        allowNetwork = true,
+                        fast = false,
+                        backgroundPriority = backgroundPriority
+                    )
                     System.err.println("[VOD-Resolver] loadCatalog: got ${rawList.size} raw series in ${System.currentTimeMillis() - fetchStart}ms, building entries...")
                     rawList.mapNotNull { item ->
                         val seriesId = item.seriesId ?: return@mapNotNull null
@@ -3303,6 +3452,11 @@ class IptvRepository @Inject constructor(
                 }
                 built
             } }
+            return if (backgroundPriority) {
+                lockBlock()
+            } else {
+                withContext(kotlinx.coroutines.NonCancellable) { lockBlock() }
+            }
         }
 
         private fun buildCatalogIndex(createdAtMs: Long, entries: List<ResolverSeriesEntry>): ResolverCatalogIndex {
@@ -4040,18 +4194,36 @@ class IptvRepository @Inject constructor(
     }
 
     suspend fun warmXtreamVodCachesIfPossible(forceNetwork: Boolean = false) {
+        val backgroundPriority = !forceNetwork
+        if (backgroundPriority && playbackPriorityController.isPlaybackActiveNow) return
         withContext(Dispatchers.IO) {
             val config = observeConfig().first()
             val creds = resolveXtreamCredentials(config.epgUrl)
                 ?: resolveXtreamCredentials(config.m3uUrl)
                 ?: return@withContext
-            runCatching {
-                loadXtreamVodStreams(creds, forceNetwork = forceNetwork)
-                loadXtreamSeriesList(creds, forceNetwork = forceNetwork)
+            val attempt = runCatching {
+                if (backgroundPriority) playbackPriorityController.ensurePlaybackIdle()
+                loadXtreamVodStreams(
+                    creds = creds,
+                    forceNetwork = forceNetwork,
+                    backgroundPriority = backgroundPriority
+                )
+                if (backgroundPriority) playbackPriorityController.ensurePlaybackIdle()
+                loadXtreamSeriesList(
+                    creds = creds,
+                    forceNetwork = forceNetwork,
+                    backgroundPriority = backgroundPriority
+                )
+                if (backgroundPriority) playbackPriorityController.ensurePlaybackIdle()
                 val activeProfileId = runCatching { profileManager.getProfileIdSync() }.getOrDefault("default")
                 val providerKey = "$activeProfileId|${xtreamCacheKey(creds)}"
-                seriesResolver.refreshCatalog(providerKey, creds)
+                seriesResolver.refreshCatalog(
+                    providerKey = providerKey,
+                    creds = creds,
+                    backgroundPriority = backgroundPriority
+                )
             }
+            attempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         }
     }
 
@@ -4197,7 +4369,8 @@ class IptvRepository @Inject constructor(
     private suspend fun loadXtreamVodStreams(
         creds: XtreamCredentials,
         fast: Boolean = false,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<XtreamVodStream> {
         return withContext(Dispatchers.IO) {
             // 1. Fast check: in-memory cache (no lock needed, fields are @Volatile)
@@ -4221,6 +4394,10 @@ class IptvRepository @Inject constructor(
                 return@withContext diskCache.items
             }
 
+            if (backgroundPriority) {
+                playbackPriorityController.ensurePlaybackIdle()
+            }
+
             // 3. Download from network — NO mutex held during download
             System.err.println("[VOD-Cache] Downloading VOD streams from network...")
             val downloadStart = System.currentTimeMillis()
@@ -4230,7 +4407,8 @@ class IptvRepository @Inject constructor(
                     url,
                     TypeToken.getParameterized(List::class.java, XtreamVodStream::class.java).type,
                     client = if (fast) xtreamLookupHttpClient else iptvHttpClient,
-                    forceNetwork = forceNetwork
+                    forceNetwork = forceNetwork,
+                    backgroundPriority = backgroundPriority
                 ) ?: emptyList()
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${vod.size} VOD streams in ${elapsed}ms")
@@ -4283,7 +4461,8 @@ class IptvRepository @Inject constructor(
     private suspend fun loadXtreamSeriesList(
         creds: XtreamCredentials,
         fast: Boolean = false,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<XtreamSeriesItem> {
         return withContext(Dispatchers.IO) {
             // 1. Fast check: in-memory cache
@@ -4303,6 +4482,10 @@ class IptvRepository @Inject constructor(
                 return@withContext diskCache.items
             }
 
+            if (backgroundPriority) {
+                playbackPriorityController.ensurePlaybackIdle()
+            }
+
             // 3. Download from network — NO mutex held
             System.err.println("[VOD-Cache] Downloading series list from network...")
             val downloadStart = System.currentTimeMillis()
@@ -4312,7 +4495,8 @@ class IptvRepository @Inject constructor(
                     url,
                     TypeToken.getParameterized(List::class.java, XtreamSeriesItem::class.java).type,
                     client = if (fast) xtreamLookupHttpClient else iptvHttpClient,
-                    forceNetwork = forceNetwork
+                    forceNetwork = forceNetwork,
+                    backgroundPriority = backgroundPriority
                 ) ?: emptyList()
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${series.size} series in ${elapsed}ms")
@@ -4339,9 +4523,14 @@ class IptvRepository @Inject constructor(
     private suspend fun getXtreamSeriesList(
         creds: XtreamCredentials,
         allowNetwork: Boolean,
-        fast: Boolean = false
+        fast: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<XtreamSeriesItem> {
-        if (allowNetwork) return loadXtreamSeriesList(creds, fast = fast)
+        if (allowNetwork) return loadXtreamSeriesList(
+            creds = creds,
+            fast = fast,
+            backgroundPriority = backgroundPriority
+        )
         // If no network allowed, try memory first, then disk
         ensureXtreamVodCacheOwnership(creds)
         if (cachedXtreamSeries.isNotEmpty()) return cachedXtreamSeries
@@ -4885,7 +5074,10 @@ class IptvRepository @Inject constructor(
         return null
     }
 
-    private suspend fun discoverEmbeddedEpgSourcesIfNeeded(playlists: List<IptvPlaylistEntry>) {
+    private suspend fun discoverEmbeddedEpgSourcesIfNeeded(
+        playlists: List<IptvPlaylistEntry>,
+        backgroundPriority: Boolean = false
+    ) {
         if (discoveredM3uEpgUrls.isNotEmpty()) return
         val candidates = playlists.filter { playlist ->
             playlist.m3uUrl.isNotBlank() &&
@@ -4897,7 +5089,7 @@ class IptvRepository @Inject constructor(
         coroutineScope {
             candidates.map { playlist ->
                 async(Dispatchers.IO) {
-                    discoverM3uHeaderEpgUrls(playlist.m3uUrl)
+                    discoverM3uHeaderEpgUrls(playlist.m3uUrl, backgroundPriority = backgroundPriority)
                 }
             }.awaitAll()
         }
@@ -4907,35 +5099,41 @@ class IptvRepository @Inject constructor(
             .forEach { discoveredM3uEpgUrls.add(it) }
     }
 
-    private fun discoverM3uHeaderEpgUrls(m3uUrl: String): List<String> {
+    private fun discoverM3uHeaderEpgUrls(
+        m3uUrl: String,
+        backgroundPriority: Boolean = false
+    ): List<String> {
         val request = Request.Builder()
             .url(m3uUrl)
             .build()
-        return runCatching {
-            iptvCatalogHttpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use emptyList()
-                val body = response.body ?: return@use emptyList()
+        val result = runCatching {
+            withBackgroundCall(request, client = iptvCatalogHttpClient, backgroundPriority = backgroundPriority) { response ->
+                if (!response.isSuccessful) return@withBackgroundCall emptyList()
+                val body = response.body ?: return@withBackgroundCall emptyList()
                 BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8), 32 * 1024).use { reader ->
                     repeat(32) {
-                        val line = reader.readLine() ?: return@use emptyList()
+                        val line = reader.readLine() ?: return@withBackgroundCall emptyList()
                         val trimmed = line.trim()
                         if (trimmed.startsWith("#EXTM3U", ignoreCase = true)) {
-                            return@use extractM3uDeclaredEpgUrls(trimmed)
+                            return@withBackgroundCall extractM3uDeclaredEpgUrls(trimmed)
                         }
                         if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                            return@use emptyList()
+                            return@withBackgroundCall emptyList()
                         }
                     }
                     emptyList()
                 }
             }
-        }.getOrDefault(emptyList())
+        }
+        result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        return result.getOrDefault(emptyList())
     }
 
     private suspend fun fetchXtreamLiveChannels(
         creds: XtreamCredentials,
         onProgress: (IptvLoadProgress) -> Unit,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<IptvChannel> {
         val categoriesUrl = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_live_categories"
         val streamsUrl = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_live_streams"
@@ -4946,7 +5144,8 @@ class IptvRepository @Inject constructor(
                 categoriesUrl,
                 TypeToken.getParameterized(List::class.java, XtreamLiveCategory::class.java).type,
                 client = iptvCatalogHttpClient,
-                forceNetwork = forceNetwork
+                forceNetwork = forceNetwork,
+                backgroundPriority = backgroundPriority
             ) ?: emptyList()
         val categoryMap = categories
             .associate { it.categoryId.orEmpty() to (it.categoryName?.trim().orEmpty().ifBlank { "Uncategorized" }) }
@@ -4957,13 +5156,17 @@ class IptvRepository @Inject constructor(
                 streamsUrl,
                 TypeToken.getParameterized(List::class.java, XtreamLiveStream::class.java).type,
                 client = iptvCatalogHttpClient,
-                forceNetwork = forceNetwork
+                forceNetwork = forceNetwork,
+                backgroundPriority = backgroundPriority
             ) ?: emptyList()
         if (streams.isEmpty()) return emptyList()
 
         val total = streams.size.coerceAtLeast(1)
         return streams.mapIndexedNotNull { index, stream ->
             if (index % 500 == 0) {
+                if (backgroundPriority) {
+                    playbackPriorityController.ensurePlaybackIdle()
+                }
                 val pct = (35 + ((index.toLong() * 55L) / total.toLong())).toInt().coerceIn(35, 90)
                 onProgress(IptvLoadProgress("Parsing provider streams... $index/$total", pct))
             }
@@ -4992,8 +5195,15 @@ class IptvRepository @Inject constructor(
         url: String,
         type: Type,
         client: OkHttpClient = iptvHttpClient,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): T? = suspendCancellableCoroutine { continuation ->
+        if (backgroundPriority && playbackPriorityController.isPlaybackActiveNow) {
+            continuation.resumeWithException(
+                CancellationException("Deferred IPTV background JSON request while video playback is active")
+            )
+            return@suspendCancellableCoroutine
+        }
         val requestBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", OkHttpProvider.userAgentOr(IPTV_USER_AGENT))
@@ -5007,40 +5217,73 @@ class IptvRepository @Inject constructor(
         val request = requestBuilder.build()
 
         val call = client.newCall(request)
+        val unregister = if (backgroundPriority) {
+            playbackPriorityController.registerCancelAction { call.cancel() }
+        } else {
+            null
+        }
 
         continuation.invokeOnCancellation {
+            unregister?.invoke()
             call.cancel()
         }
 
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resume(null)
+                unregister?.invoke()
+                if (!continuation.isActive) return
+                if (backgroundPriority && (playbackPriorityController.isPlaybackActiveNow || call.isCanceled())) {
+                    continuation.resumeWithException(
+                        CancellationException("IPTV background JSON request cancelled to prioritize video playback", e)
+                    )
+                } else {
+                    continuation.resume(null)
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 if (!continuation.isActive) {
+                    unregister?.invoke()
                     response.close()
                     return
                 }
-                response.use {
-                    if (!it.isSuccessful) {
-                        continuation.resume(null)
-                        return
-                    }
-                    val responseBody = it.body
-                    if (responseBody == null) {
-                        continuation.resume(null)
-                        return
-                    }
-                    try {
-                        responseBody.charStream().use { reader ->
-                            val result = gson.fromJson<T>(reader, type)
-                            if (continuation.isActive) continuation.resume(result)
+                try {
+                    response.use {
+                        if (backgroundPriority && playbackPriorityController.isPlaybackActiveNow) {
+                            continuation.resumeWithException(
+                                CancellationException("IPTV background JSON response discarded to prioritize video playback")
+                            )
+                            return
                         }
-                    } catch (error: Throwable) {
-                        System.err.println("IptvRepository: JSON request failed for ${redactIptvUrl(url)}: ${error.message}")
-                        if (continuation.isActive) continuation.resume(null)
+                        if (!it.isSuccessful) {
+                            continuation.resume(null)
+                            return
+                        }
+                        val responseBody = it.body
+                        if (responseBody == null) {
+                            continuation.resume(null)
+                            return
+                        }
+                        try {
+                            responseBody.charStream().use { reader ->
+                                val result = gson.fromJson<T>(reader, type)
+                                if (continuation.isActive) continuation.resume(result)
+                            }
+                        } catch (error: Throwable) {
+                            if (backgroundPriority && (playbackPriorityController.isPlaybackActiveNow || call.isCanceled())) {
+                                if (continuation.isActive) {
+                                    continuation.resumeWithException(
+                                        CancellationException("IPTV background JSON parse cancelled to prioritize video playback", error)
+                                    )
+                                }
+                            } else {
+                                System.err.println("IptvRepository: JSON request failed for ${redactIptvUrl(url)}: ${error.message}")
+                                if (continuation.isActive) continuation.resume(null)
+                            }
+                        }
                     }
+                } finally {
+                    unregister?.invoke()
                 }
             }
         })
@@ -5049,7 +5292,8 @@ class IptvRepository @Inject constructor(
     private fun fetchAndParseM3uOnce(
         url: String,
         onProgress: (IptvLoadProgress) -> Unit,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        backgroundPriority: Boolean = false
     ): List<IptvChannel> {
         val requestBuilder = Request.Builder()
             .url(url)
@@ -5062,7 +5306,7 @@ class IptvRepository @Inject constructor(
         }
             
         val request = requestBuilder.build()
-        iptvHttpClient.newCall(request).execute().use { response ->
+        return withBackgroundCall(request, client = iptvHttpClient, backgroundPriority = backgroundPriority) { response ->
             val raw = response.body?.byteStream() ?: throw IllegalStateException("M3U response was empty.")
             val contentLength = response.body?.contentLength()?.takeIf { it > 0L }
             val progressStream = ProgressInputStream(raw) { bytesRead ->
@@ -5095,11 +5339,15 @@ class IptvRepository @Inject constructor(
                 throw IllegalStateException("M3U request failed (HTTP ${response.code}). $detail")
             }
             onProgress(IptvLoadProgress("Parsing channels...", 78))
-            return parseM3u(stream, onProgress)
+            parseM3u(stream, onProgress, backgroundPriority = backgroundPriority)
         }
     }
 
-    private fun fetchAndParseEpg(url: String, channels: List<IptvChannel>): Map<String, IptvNowNext> {
+    private fun fetchAndParseEpg(
+        url: String,
+        channels: List<IptvChannel>,
+        backgroundPriority: Boolean = false
+    ): Map<String, IptvNowNext> {
         fun epgRequest(targetUrl: String, userAgent: String): Request {
             return Request.Builder()
                 .url(targetUrl)
@@ -5113,14 +5361,7 @@ class IptvRepository @Inject constructor(
 
         val primaryUserAgent = OkHttpProvider.userAgentOr(IPTV_USER_AGENT)
         val fallbackUserAgent = OkHttpProvider.userAgentOr(BROWSER_USER_AGENT)
-        var response = iptvHttpClient.newCall(epgRequest(url, primaryUserAgent)).execute()
-        if (!response.isSuccessful && response.code in setOf(511, 403, 401)) {
-            response.close()
-            response = iptvHttpClient.newCall(
-                epgRequest(url, fallbackUserAgent)
-            ).execute()
-        }
-        response.use { safeResponse ->
+        fun parseEpgResponse(safeResponse: Response): Map<String, IptvNowNext> {
             val stream = safeResponse.body?.byteStream() ?: throw IllegalStateException("Empty EPG response")
             val prepared = BufferedInputStream(prepareInputStream(stream, url))
             if (!safeResponse.isSuccessful && !looksLikeXmlTv(prepared)) {
@@ -5134,17 +5375,23 @@ class IptvRepository @Inject constructor(
             try {
                 val sanitized = BackslashEscapeSanitizingInputStream(prepared)
                 return parseXmlTvNowNext(BufferedInputStream(sanitized), channels)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (streamError: Exception) {
+                if (backgroundPriority && playbackPriorityController.isPlaybackActiveNow) {
+                    throw CancellationException("EPG parse cancelled to prioritize video playback", streamError)
+                }
                 // Streaming parse failed – the network stream is consumed, so we
                 // cannot retry from it.  Check if we got a useful partial result
                 // or need to re-download.  Re-download and spool to disk for retries.
                 val tmpFile = File.createTempFile("epg_", ".xml", context.cacheDir)
                 try {
                     // Re-download
-                    val retryResponse = iptvHttpClient.newCall(
-                        epgRequest(url, primaryUserAgent)
-                    ).execute()
-                    retryResponse.use { rr ->
+                    withBackgroundCall(
+                        epgRequest(url, primaryUserAgent),
+                        client = iptvHttpClient,
+                        backgroundPriority = backgroundPriority
+                    ) { rr ->
                         val retryStream = rr.body?.byteStream()
                             ?: throw IllegalStateException("Empty EPG retry response")
                         BufferedInputStream(prepareInputStream(retryStream, url)).use { input ->
@@ -5154,11 +5401,19 @@ class IptvRepository @Inject constructor(
                         }
                     }
 
+                    if (backgroundPriority) {
+                        playbackPriorityController.ensurePlaybackIdle()
+                    }
                     try {
                         return FileInputStream(tmpFile).use { input ->
                             parseXmlTvNowNext(BufferedInputStream(input), channels)
                         }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {
+                        if (backgroundPriority) {
+                            playbackPriorityController.ensurePlaybackIdle()
+                        }
                         // Final fallback: SAX parser (different engine).
                         return FileInputStream(tmpFile).use { input ->
                             val sanitized2 = BackslashEscapeSanitizingInputStream(BufferedInputStream(input))
@@ -5170,6 +5425,28 @@ class IptvRepository @Inject constructor(
                     cleanupStaleEpgTempFiles(maxAgeMs = 60_000L)
                 }
             }
+        }
+
+        val retryWithFallbackUa = withBackgroundCall(
+            epgRequest(url, primaryUserAgent),
+            client = iptvHttpClient,
+            backgroundPriority = backgroundPriority
+        ) { response ->
+            if (!response.isSuccessful && response.code in setOf(511, 403, 401)) {
+                null
+            } else {
+                parseEpgResponse(response)
+            }
+        }
+        if (retryWithFallbackUa != null) {
+            return retryWithFallbackUa
+        }
+        return withBackgroundCall(
+            epgRequest(url, fallbackUserAgent),
+            client = iptvHttpClient,
+            backgroundPriority = backgroundPriority
+        ) { response ->
+            parseEpgResponse(response)
         }
     }
 
@@ -5298,7 +5575,8 @@ class IptvRepository @Inject constructor(
         config: IptvConfig,
         channels: List<IptvChannel>,
         onProgress: (IptvLoadProgress) -> Unit,
-        listingLimit: Int = xtreamShortEpgLimit
+        listingLimit: Int = xtreamShortEpgLimit,
+        backgroundPriority: Boolean = false
     ): Map<String, IptvNowNext>? {
         val groups = groupXtreamChannelsByCredentials(config, channels)
         if (groups.isEmpty()) return null
@@ -5306,13 +5584,22 @@ class IptvRepository @Inject constructor(
         val merged = ConcurrentHashMap<String, IptvNowNext>()
         groups.entries.forEachIndexed { index, (creds, providerChannels) ->
             if (providerChannels.isEmpty()) return@forEachIndexed
+            if (backgroundPriority) {
+                playbackPriorityController.ensurePlaybackIdle()
+            }
             onProgress(
                 IptvLoadProgress(
                     "Loading EPG provider ${index + 1}/${groups.size}...",
                     90 + ((index * 6) / groups.size.coerceAtLeast(1))
                 )
             )
-            val parsed = fetchXtreamShortEpg(creds, providerChannels, onProgress, listingLimit)
+            val parsed = fetchXtreamShortEpg(
+                creds = creds,
+                channels = providerChannels,
+                onProgress = onProgress,
+                listingLimit = listingLimit,
+                backgroundPriority = backgroundPriority
+            )
             if (!parsed.isNullOrEmpty()) {
                 merged.putAll(parsed)
             }
@@ -5323,7 +5610,8 @@ class IptvRepository @Inject constructor(
     private suspend fun fetchXtreamFullEpgForActiveProviders(
         config: IptvConfig,
         channels: List<IptvChannel>,
-        onProgress: (IptvLoadProgress) -> Unit
+        onProgress: (IptvLoadProgress) -> Unit,
+        backgroundPriority: Boolean = false
     ): Map<String, IptvNowNext>? {
         val groups = groupXtreamChannelsByCredentials(config, channels)
         if (groups.isEmpty()) return null
@@ -5331,13 +5619,21 @@ class IptvRepository @Inject constructor(
         val merged = ConcurrentHashMap<String, IptvNowNext>()
         groups.entries.forEachIndexed { index, (creds, providerChannels) ->
             if (providerChannels.isEmpty()) return@forEachIndexed
+            if (backgroundPriority) {
+                playbackPriorityController.ensurePlaybackIdle()
+            }
             onProgress(
                 IptvLoadProgress(
                     "Loading full Xtream guide ${index + 1}/${groups.size}...",
                     90 + ((index * 6) / groups.size.coerceAtLeast(1))
                 )
             )
-            val parsed = fetchXtreamFullEpg(creds, providerChannels, onProgress)
+            val parsed = fetchXtreamFullEpg(
+                creds = creds,
+                channels = providerChannels,
+                onProgress = onProgress,
+                backgroundPriority = backgroundPriority
+            )
             if (!parsed.isNullOrEmpty()) {
                 merged.putAll(parsed)
             }
@@ -5381,7 +5677,8 @@ class IptvRepository @Inject constructor(
         creds: XtreamCredentials,
         channels: List<IptvChannel>,
         onProgress: (IptvLoadProgress) -> Unit,
-        listingLimit: Int = xtreamShortEpgLimit
+        listingLimit: Int = xtreamShortEpgLimit,
+        backgroundPriority: Boolean = false
     ): Map<String, IptvNowNext>? {
         if (channels.isEmpty()) return null
 
@@ -5447,7 +5744,8 @@ class IptvRepository @Inject constructor(
             creds = creds,
             streamIds = streamIds,
             timeoutMillis = xtreamShortEpgTimeout(streamIds.size),
-            listingLimit = listingLimit
+            listingLimit = listingLimit,
+            backgroundPriority = backgroundPriority
         ) { _, hadError ->
             fetched++
             if (hadError) errors++
@@ -5476,7 +5774,8 @@ class IptvRepository @Inject constructor(
     private suspend fun fetchXtreamFullEpg(
         creds: XtreamCredentials,
         channels: List<IptvChannel>,
-        onProgress: (IptvLoadProgress) -> Unit
+        onProgress: (IptvLoadProgress) -> Unit,
+        backgroundPriority: Boolean = false
     ): Map<String, IptvNowNext>? {
         if (channels.isEmpty()) return null
 
@@ -5512,7 +5811,8 @@ class IptvRepository @Inject constructor(
             creds = creds,
             streamIds = streamIds,
             timeoutMillis = xtreamFullEpgSweepTimeout(streamIds.size),
-            parallelism = xtreamFullEpgSweepConcurrency(streamIds.size)
+            parallelism = xtreamFullEpgSweepConcurrency(streamIds.size),
+            backgroundPriority = backgroundPriority
         ) { _, hadError ->
             fetched++
             if (hadError) errors++
@@ -5602,6 +5902,7 @@ class IptvRepository @Inject constructor(
         timeoutMillis: Long = 180_000L,
         listingLimit: Int = xtreamShortEpgLimit,
         allowUnboundedFallback: Boolean = true,
+        backgroundPriority: Boolean = false,
         onStreamProcessed: (Int, Boolean) -> Unit = { _, _ -> }
     ): List<XtreamEpgListing> {
         // Concurrency bumped 20 → 32 so a 25k-channel sweep finishes inside
@@ -5628,7 +5929,8 @@ class IptvRepository @Inject constructor(
                                     var resp: XtreamEpgResponse? = requestJson(
                                         url,
                                         XtreamEpgResponse::class.java,
-                                        client = xtreamGuideHttpClient
+                                        client = xtreamGuideHttpClient,
+                                        backgroundPriority = backgroundPriority
                                     )
                                     listings = resp?.epgListings
                                     if (listings.isNullOrEmpty() && allowUnboundedFallback) {
@@ -5637,7 +5939,8 @@ class IptvRepository @Inject constructor(
                                         resp = requestJson(
                                             fallbackUrl,
                                             XtreamEpgResponse::class.java,
-                                            client = xtreamGuideHttpClient
+                                            client = xtreamGuideHttpClient,
+                                            backgroundPriority = backgroundPriority
                                         )
                                         listings = resp?.epgListings
                                     }
@@ -5647,7 +5950,8 @@ class IptvRepository @Inject constructor(
                                         val simpleResp: JsonObject? = requestJson(
                                             url = simpleUrl,
                                             type = JsonObject::class.java,
-                                            client = xtreamCatchupGuideHttpClient
+                                            client = xtreamCatchupGuideHttpClient,
+                                            backgroundPriority = backgroundPriority
                                         )
                                         if (simpleResp == null) {
                                             hadError = true
@@ -5665,6 +5969,8 @@ class IptvRepository @Inject constructor(
                                             System.err.println("[EPG] Sample response for stream_id=$sid: channelId=${sample.channelId} epgId=${sample.epgId} streamId=${sample.streamId} start=${sample.start} startTs=${sample.startTimestamp} title=${sample.title?.take(40)}")
                                         }
                                     }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
                                 } catch (_: Exception) { hadError = true }
                                 onStreamProcessed(sid, hadError)
                             }
@@ -5692,6 +5998,7 @@ class IptvRepository @Inject constructor(
         streamIds: List<Int>,
         timeoutMillis: Long = 16_000L,
         parallelism: Int = 4,
+        backgroundPriority: Boolean = false,
         onStreamProcessed: (Int, Boolean) -> Unit = { _, _ -> }
     ): List<XtreamEpgListing> {
         val distinctStreamIds = streamIds.distinct()
@@ -5711,7 +6018,8 @@ class IptvRepository @Inject constructor(
                                 val resp: JsonObject? = requestJson(
                                     url = url,
                                     type = JsonObject::class.java,
-                                    client = xtreamCatchupGuideHttpClient
+                                    client = xtreamCatchupGuideHttpClient,
+                                    backgroundPriority = backgroundPriority
                                 )
                                 if (resp == null) {
                                     hadError = true
@@ -5721,6 +6029,8 @@ class IptvRepository @Inject constructor(
                                 if (listings.isNotEmpty()) {
                                     listingsResult.addAll(listings)
                                 }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
                             } catch (_: Exception) {
                                 hadError = true
                             }
@@ -6014,7 +6324,8 @@ class IptvRepository @Inject constructor(
 
     private fun parseM3u(
         input: InputStream,
-        onProgress: (IptvLoadProgress) -> Unit
+        onProgress: (IptvLoadProgress) -> Unit,
+        backgroundPriority: Boolean = false
     ): List<IptvChannel> {
         val channels = mutableListOf<IptvChannel>()
         val seenChannelIds = HashSet<String>()
@@ -6024,6 +6335,9 @@ class IptvRepository @Inject constructor(
 
         BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8), 256 * 1024).use { reader ->
             while (true) {
+                if (backgroundPriority && parsedCount % 250 == 0) {
+                    playbackPriorityController.ensurePlaybackIdle()
+                }
                 val rawLine = reader.readLine() ?: break
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue

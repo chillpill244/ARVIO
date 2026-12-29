@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -195,6 +196,13 @@ class ProfileViewModel @Inject constructor(
                 viewModelScope.launch(Dispatchers.IO) {
                     delay(45_000L)
                     if (profileRepository.getActiveProfileId() != profile.id) return@launch
+                    if (iptvRepository.isPlaybackActiveNow) {
+                        iptvRepository.playbackActiveFlow.first { !it }
+                        delay(15_000L)
+                        if (iptvRepository.isPlaybackActiveNow || profileRepository.getActiveProfileId() != profile.id) {
+                            return@launch
+                        }
+                    }
                     runCatching {
                         iptvRepository.prefetchFreshStartupData()
                     }

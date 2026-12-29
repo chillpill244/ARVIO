@@ -1224,7 +1224,8 @@ fun LiveTvScreen(
                 Lifecycle.Event.ON_PAUSE -> exoPlayer.pause()
                 Lifecycle.Event.ON_RESUME -> {
                     if (playingChannelId != null) exoPlayer.play()
-                    if (currentUiState.isConfigured &&
+                    if (playingChannelId == null &&
+                        currentUiState.isConfigured &&
                         currentUiState.snapshot.channels.isNotEmpty() &&
                         viewModel.iptvRepository.cachedEpgAgeMs() > 6 * 60 * 60_000L
                     ) {

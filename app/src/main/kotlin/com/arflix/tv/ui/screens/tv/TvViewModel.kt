@@ -9,6 +9,7 @@ import com.arflix.tv.data.repository.CloudSyncRepository
 import com.arflix.tv.data.repository.IptvConfig
 import com.arflix.tv.data.repository.IptvRepository
 import com.arflix.tv.data.repository.IptvTvSessionState
+import com.arflix.tv.data.repository.PlaybackPriorityController
 import com.arflix.tv.util.AppLogger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,7 @@ private const val RichCatchupRefreshThrottleMs = 45_000L
 private const val CurrentChannelEpgRefreshThrottleMs = 12_000L
 private const val LargeListCompleteGuideCoverageTarget = 0.75f
 private const val PlaybackEpgBackfillResumeDelayMs = 90_000L
+private const val PlaybackBackgroundResumeDelayMs = 15_000L
 private const val LargeListCompleteEpgBackfillStartupDelayMs = 180_000L
 
 data class TvUiState(
@@ -73,7 +75,8 @@ data class TvUiState(
 @HiltViewModel
 class TvViewModel @Inject constructor(
     val iptvRepository: IptvRepository,
-    private val cloudSyncRepository: CloudSyncRepository
+    private val cloudSyncRepository: CloudSyncRepository,
+    private val playbackPriorityController: PlaybackPriorityController
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TvUiState())
@@ -104,6 +107,11 @@ class TvViewModel @Inject constructor(
     private var deferredCompleteEpgBackfill: Boolean = false
     private val deferredCompleteEpgPriorityIds = LinkedHashSet<String>()
     private var deferredCompleteEpgBackfillJob: Job? = null
+    private var deferredPlaylistRefreshForce: Boolean? = null
+    private var deferredVodWarmup: Boolean = false
+    private var deferredBackgroundResumeJob: Job? = null
+    private var activeRefreshForce: Boolean = false
+    private var activeRefreshShowLoading: Boolean = false
     private var preparedContentJob: Job? = null
     private var preparedContentRevision: Long = 0L
     private val resolvedStalkerStreamCache = LinkedHashMap<String, String>()
@@ -138,6 +146,7 @@ class TvViewModel @Inject constructor(
     init {
         observeConfigAndFavorites()
         observeTvSession()
+        observePlaybackPriority()
         viewModelScope.launch {
             runCatching { iptvRepository.warmupFromCacheOnly() }
             // Try fast non-blocking in-memory read first; fall back to mutex-guarded disk read
@@ -242,13 +251,20 @@ class TvViewModel @Inject constructor(
     }
 
     fun refresh(force: Boolean, showLoading: Boolean = true, forceEpg: Boolean = false) {
+        val hasExistingChannels = _uiState.value.snapshot.channels.isNotEmpty()
+        if (isPlaybackPriorityActive() && hasExistingChannels && !showLoading) {
+            deferredPlaylistRefreshForce = (deferredPlaylistRefreshForce == true) || force
+            AppLogger.breadcrumb(tag = "IPTV", message = "Deferred playlist refresh while playback is active (force=$force)")
+            return
+        }
         if (refreshJob?.isActive == true) return
         if (force) {
             epgRefreshJob?.cancel()
         }
+        activeRefreshForce = force
+        activeRefreshShowLoading = showLoading
 
         refreshJob = viewModelScope.launch {
-            val hasExistingChannels = _uiState.value.snapshot.channels.isNotEmpty()
             if (showLoading && !hasExistingChannels) {
                 _uiState.value = _uiState.value.copy(
                     isLoading = true,
@@ -324,6 +340,12 @@ class TvViewModel @Inject constructor(
                     pendingForcedReload = true
                 }
             }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) {
+                    if (isPlaybackPriorityActive()) {
+                        deferredPlaylistRefreshForce = (deferredPlaylistRefreshForce == true) || force
+                    }
+                    return@onFailure
+                }
                 AppLogger.recordException(
                     throwable = error,
                     context = mapOf(
@@ -359,6 +381,8 @@ class TvViewModel @Inject constructor(
         }.also { job ->
             job.invokeOnCompletion {
                 refreshJob = null
+                activeRefreshForce = false
+                activeRefreshShowLoading = false
                 if (pendingForcedReload) {
                     pendingForcedReload = false
                     refresh(force = true, showLoading = false, forceEpg = false)
@@ -368,9 +392,19 @@ class TvViewModel @Inject constructor(
     }
 
     private fun warmXtreamVodCache() {
+        if (isPlaybackPriorityActive()) {
+            deferredVodWarmup = true
+            return
+        }
         if (warmVodJob?.isActive == true) return
         warmVodJob = viewModelScope.launch(Dispatchers.IO) {
-            runCatching { iptvRepository.warmXtreamVodCachesIfPossible() }
+            val attempt = runCatching { iptvRepository.warmXtreamVodCachesIfPossible() }
+            attempt.exceptionOrNull()?.let {
+                if (it is kotlinx.coroutines.CancellationException) {
+                    deferredVodWarmup = true
+                    throw it
+                }
+            }
         }.also { job ->
             job.invokeOnCompletion { warmVodJob = null }
         }
@@ -595,21 +629,79 @@ class TvViewModel @Inject constructor(
         setUiState(current.copy(epgBackfillInProgress = inProgress))
     }
 
-    fun setLiveTvPlaybackActive(active: Boolean) {
-        if (liveTvPlaybackActive == active) return
-        liveTvPlaybackActive = active
+    private fun isPlaybackPriorityActive(): Boolean =
+        liveTvPlaybackActive || playbackPriorityController.isPlaybackActiveNow
+
+    private fun observePlaybackPriority() {
+        viewModelScope.launch {
+            playbackPriorityController.isPlaybackActive.collect { active ->
+                handlePlaybackPriorityChange(active)
+            }
+        }
+    }
+
+    fun setLiveTvPlaybackActive(active: Boolean, sessionKey: String = "live_tv_screen") {
+        playbackPriorityController.setPlaybackActive(sessionKey, active)
+        if (liveTvPlaybackActive == active && sessionKey == "live_tv_screen") return
+        if (sessionKey == "live_tv_screen") {
+            liveTvPlaybackActive = active
+        }
+        handlePlaybackPriorityChange(isPlaybackPriorityActive())
+    }
+
+    private fun handlePlaybackPriorityChange(active: Boolean) {
         if (active) {
             deferredCompleteEpgBackfillJob?.cancel()
             deferredCompleteEpgBackfillJob = null
+            deferredBackgroundResumeJob?.cancel()
+            deferredBackgroundResumeJob = null
             if (completeEpgBackfillJob?.isActive == true) {
                 deferredCompleteEpgBackfill = true
                 lastCompleteEpgBackfillKey = null
-                System.err.println("[EPG-Complete] Pausing full guide backfill because live playback started")
+                System.err.println("[EPG-Complete] Pausing full guide backfill because video playback started")
                 completeEpgBackfillJob?.cancel()
                 setEpgBackfillInProgress(false)
             }
+            if (fullEpgWarmupJob?.isActive == true) {
+                fullEpgWarmupJob?.cancel()
+                lastFullEpgWarmupKey = null
+            }
+            if (warmVodJob?.isActive == true) {
+                deferredVodWarmup = true
+                warmVodJob?.cancel()
+            }
+            if (refreshJob?.isActive == true && !activeRefreshShowLoading && _uiState.value.snapshot.channels.isNotEmpty()) {
+                deferredPlaylistRefreshForce = (deferredPlaylistRefreshForce == true) || activeRefreshForce
+                refreshJob?.cancel()
+            }
         } else {
+            scheduleDeferredBackgroundWork()
             scheduleDeferredCompleteEpgBackfill()
+        }
+    }
+
+    private fun scheduleDeferredBackgroundWork() {
+        if (deferredPlaylistRefreshForce == null && !deferredVodWarmup) return
+        if (deferredBackgroundResumeJob?.isActive == true) return
+        deferredBackgroundResumeJob = viewModelScope.launch {
+            delay(PlaybackBackgroundResumeDelayMs)
+            if (isPlaybackPriorityActive()) return@launch
+            val pendingForce = deferredPlaylistRefreshForce
+            deferredPlaylistRefreshForce = null
+            val shouldWarmVod = deferredVodWarmup
+            deferredVodWarmup = false
+            if (pendingForce != null) {
+                refresh(force = pendingForce, showLoading = false, forceEpg = false)
+            }
+            if (shouldWarmVod && !isPlaybackPriorityActive()) {
+                warmXtreamVodCache()
+            }
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (deferredBackgroundResumeJob === job) {
+                    deferredBackgroundResumeJob = null
+                }
+            }
         }
     }
 
@@ -630,7 +722,7 @@ class TvViewModel @Inject constructor(
         deferredCompleteEpgBackfillJob?.cancel()
         deferredCompleteEpgBackfillJob = viewModelScope.launch {
             delay(PlaybackEpgBackfillResumeDelayMs)
-            if (liveTvPlaybackActive) return@launch
+            if (isPlaybackPriorityActive()) return@launch
             val priorityIds = deferredCompleteEpgPriorityIds.toList()
             deferredCompleteEpgPriorityIds.clear()
             deferredCompleteEpgBackfill = false
@@ -668,6 +760,7 @@ class TvViewModel @Inject constructor(
     }
 
     private fun startFullEpgWarmup() {
+        if (isPlaybackPriorityActive()) return
         val state = _uiState.value
         val channels = state.snapshot.channels
         if (channels.isEmpty()) return
@@ -768,7 +861,7 @@ class TvViewModel @Inject constructor(
         val largeList = isLargeIptvList(channels.size)
         if (!state.isConfigured || channels.isEmpty()) return
         if (!hasNetworkEpgSource(state.config)) return
-        if (liveTvPlaybackActive) {
+        if (isPlaybackPriorityActive()) {
             deferCompleteEpgBackfill(priorityChannelIds)
             return
         }
@@ -854,7 +947,7 @@ class TvViewModel @Inject constructor(
                 else -> 250L
             }
             delay(startupDelay)
-            if (liveTvPlaybackActive) {
+            if (isPlaybackPriorityActive()) {
                 deferCompleteEpgBackfill(priorityChannelIds)
                 return@launch
             }

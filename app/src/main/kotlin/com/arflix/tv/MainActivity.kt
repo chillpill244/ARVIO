@@ -373,6 +373,11 @@ class MainActivity : ComponentActivity() {
                 val repo = iptvRepository.get()
                 runCatching { repo.warmupFromCacheOnly() }
                 kotlinx.coroutines.delay(60_000L)
+                if (repo.isPlaybackActiveNow) {
+                    repo.playbackActiveFlow.first { !it }
+                    kotlinx.coroutines.delay(15_000L)
+                    if (repo.isPlaybackActiveNow) return@launch
+                }
                 runCatching { repo.prefetchFreshStartupData() }
             }
         }

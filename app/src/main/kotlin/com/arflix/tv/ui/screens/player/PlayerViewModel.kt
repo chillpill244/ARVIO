@@ -14,6 +14,7 @@ import com.arflix.tv.data.model.StreamSource
 import com.arflix.tv.data.model.Subtitle
 import com.arflix.tv.data.repository.MediaRepository
 import com.arflix.tv.data.repository.HomeServerRepository
+import com.arflix.tv.data.repository.PlaybackPriorityController
 import com.arflix.tv.data.repository.PlaybackTelemetryRepository
 import com.arflix.tv.data.repository.ProfileManager
 import com.arflix.tv.data.repository.SkipInterval
@@ -170,7 +171,8 @@ class PlayerViewModel @Inject constructor(
     private val tmdbApi: TmdbApi,
     private val skipIntroRepository: SkipIntroRepository,
     private val playbackTelemetryRepository: PlaybackTelemetryRepository,
-    private val downloadsRepository: DownloadsRepository
+    private val downloadsRepository: DownloadsRepository,
+    private val playbackPriorityController: PlaybackPriorityController
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -3051,8 +3053,18 @@ class PlayerViewModel @Inject constructor(
             .lowercase()
     }
 
+    fun setPlaybackActive(active: Boolean) {
+        playbackPriorityController.setPlaybackActive(PLAYBACK_SESSION_KEY, active)
+    }
+
+    override fun onCleared() {
+        playbackPriorityController.setPlaybackActive(PLAYBACK_SESSION_KEY, false)
+        super.onCleared()
+    }
+
     companion object {
         private const val TAG = "PlayerViewModel"
+        private const val PLAYBACK_SESSION_KEY = "player_screen"
 
         /** Known debrid service CDN domains. Reachability checks are skipped for these. */
         private val DEBRID_CDN_DOMAINS = setOf(

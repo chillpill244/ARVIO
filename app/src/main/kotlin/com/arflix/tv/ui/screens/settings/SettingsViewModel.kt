@@ -1926,6 +1926,7 @@ class SettingsViewModel @Inject constructor(
                 val snapshot = iptvRepository.loadSnapshot(
                     forcePlaylistReload = force,
                     forceEpgReload = false,
+                    allowDuringPlayback = true,
                     onProgress = { progress ->
                         _uiState.value = _uiState.value.copy(
                             isIptvLoading = true,

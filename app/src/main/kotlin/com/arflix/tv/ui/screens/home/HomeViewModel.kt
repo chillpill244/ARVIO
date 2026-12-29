@@ -731,8 +731,8 @@ class HomeViewModel @Inject constructor(
                 val channelIds = currentFavTv.items.mapNotNull { getIptvChannelId(it) }.toSet()
                 if (channelIds.isEmpty()) return@launch
 
-                // Optionally do network refresh first
-                if (networkFetch) {
+                // Optionally do network refresh first (skip during active playback)
+                if (networkFetch && !iptvRepository.isPlaybackActiveNow) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastEpgNetworkRefreshMs >= EPG_NETWORK_REFRESH_MS) {
                         lastEpgNetworkRefreshMs = now
@@ -1484,15 +1484,21 @@ class HomeViewModel @Inject constructor(
             }
         }
         scheduleInitialHomeLoad()
-        // Defer heavy background warmups so first-launch navigation remains smooth.
+        // Defer heavy background warmups so first-launch navigation and active
+        // video playback remain smooth and uninterrupted.
         viewModelScope.launch {
             delay(if (isLowRamDevice) 10 * 60_000L else 8 * 60_000L)
-            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                try {
-                    iptvRepository.warmXtreamVodCachesIfPossible()
-                } catch (e: Exception) {
-                    AppLogger.e("HomeVM", "warmXtreamVodCachesIfPossible failed", e)
-                }
+            if (iptvRepository.isPlaybackActiveNow) {
+                iptvRepository.playbackActiveFlow.first { !it }
+                delay(15_000L)
+                if (iptvRepository.isPlaybackActiveNow) return@launch
+            }
+            try {
+                iptvRepository.warmXtreamVodCachesIfPossible()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("HomeVM", "warmXtreamVodCachesIfPossible failed", e)
             }
         }
         viewModelScope.launch {
@@ -1516,9 +1522,13 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             delay(if (isLowRamDevice) 8 * 60_000L else 6 * 60_000L)
             // Warm IPTV channels + EPG in background after startup settles.
-            // First load from disk cache (fast), then do targeted network EPG refresh
-            // for favorite channels so home screen shows current program info.
+            // Defer until any active video playback has ended.
             try {
+                if (iptvRepository.isPlaybackActiveNow) {
+                    iptvRepository.playbackActiveFlow.first { !it }
+                    delay(15_000L)
+                    if (iptvRepository.isPlaybackActiveNow) return@launch
+                }
                 iptvRepository.prefetchFreshStartupData()
                 val snapshot = iptvRepository.getMemoryCachedSnapshot() ?: return@launch
                 // Phase 2: Refresh EPG for favorite channels (lightweight network call)

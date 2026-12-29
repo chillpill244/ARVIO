@@ -487,6 +487,9 @@ fun PlayerScreen(
     // AtomicBoolean gives cross-thread visibility; Compose state drives recomposition.
     val playerReleasedAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var playerReleased by remember { mutableStateOf(false) }
+    LaunchedEffect(playerReleased) {
+        viewModel.setPlaybackActive(!playerReleased)
+    }
 
     // Picture-in-Picture state
     var isInPipMode by remember { mutableStateOf(false) }
@@ -1964,6 +1967,7 @@ fun PlayerScreen(
             controlsSeekJob?.cancel()
             playerReleasedAtomic.set(true)
             playerReleased = true
+            viewModel.setPlaybackActive(false)
             runCatching {
                 val safeDuration = exoPlayer.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
                 val safeProgressPercent = if (safeDuration > 0L) {
