@@ -324,7 +324,7 @@ fun PlayerScreen(
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var hasPlaybackStarted by remember { mutableStateOf(false) }  // Track if playback has actually started
-    var showControls by remember { mutableStateOf(true) }
+    var showControls by remember { mutableStateOf(false) }
     // Bumped on every key press while controls are visible so the auto-hide
     // countdown restarts on each D-pad interaction instead of hiding mid-use.
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
@@ -1706,12 +1706,17 @@ fun PlayerScreen(
     // only composed while not buffering — on first load the request would
     // otherwise fire too early, fail silently, and never retry, leaving the
     // controls visible with no focus anywhere.
-    LaunchedEffect(showControls, hasPlaybackStarted, isBuffering) {
-        if (showControls && hasPlaybackStarted && !isBuffering &&
-            !showSubtitleMenu && !showSourceMenu && uiState.error == null
+    val controlsAvailable = hasPlaybackStarted || uiState.streams.isNotEmpty() || uiState.selectedStreamUrl != null
+    LaunchedEffect(showControls, controlsAvailable, hasPlaybackStarted, isBuffering, showSubtitleMenu, showSourceMenu, showAudioMenu, showSpeedMenu, uiState.error) {
+        if (showControls && controlsAvailable &&
+            !showSubtitleMenu && !showSourceMenu && !showAudioMenu && !showSpeedMenu && uiState.error == null
         ) {
-            delay(300)
-            val target = if (focusPillRowOnShow) subtitleButtonFocusRequester else playButtonFocusRequester
+            delay(if (hasPlaybackStarted && !isBuffering) 300 else 150)
+            val target = when {
+                focusPillRowOnShow -> subtitleButtonFocusRequester
+                !hasPlaybackStarted || isBuffering -> sourceButtonFocusRequester
+                else -> playButtonFocusRequester
+            }
             focusPillRowOnShow = false
             // Retry briefly: the focus node may not be attached yet right
             // after the AnimatedVisibility enter, making requestFocus() throw.
@@ -2898,9 +2903,10 @@ fun PlayerScreen(
             )
         }
 
-        // Netflix-style Controls Overlay
+        // Netflix-style Controls Overlay — also available while buffering so the user
+        // can open Sources (or other bottom bar controls) without waiting for first frame.
         AnimatedVisibility(
-            visible = hasPlaybackStarted && showControls && !showSubtitleMenu && !showSourceMenu && !isInPipMode,
+            visible = controlsAvailable && showControls && !showSubtitleMenu && !showSourceMenu && !isInPipMode && uiState.error == null,
             enter = fadeIn(androidx.compose.animation.core.tween(150)),
             exit = fadeOut(androidx.compose.animation.core.tween(200))
         ) {
@@ -3150,8 +3156,16 @@ fun PlayerScreen(
                                         Key.DirectionLeft -> { queueControlsSeek(-10_000L); true }
                                         Key.DirectionRight -> { queueControlsSeek(10_000L); true }
                                         Key.Enter, Key.DirectionCenter -> { commitControlsSeekNow(); true }
-                                        Key.DirectionUp -> { playButtonFocusRequester.requestFocus(); true }
-                                        Key.DirectionDown -> { subtitleButtonFocusRequester.requestFocus(); true }
+                                        Key.DirectionUp -> {
+                                            if (!isBuffering) {
+                                                runCatching { playButtonFocusRequester.requestFocus() }
+                                            }
+                                            true
+                                        }
+                                        Key.DirectionDown -> {
+                                            runCatching { subtitleButtonFocusRequester.requestFocus() }
+                                            true
+                                        }
                                         else -> false
                                     }
                                 } else false
@@ -3504,10 +3518,10 @@ fun PlayerScreen(
                 longRebufferCount = 0
                 viewModel.selectStream(stream, exoPlayer.currentPosition)
                 showSourceMenu = false
-                showControls = true
+                showControls = false
                 coroutineScope.launch {
-                    delay(150)
-                    runCatching { sourceButtonFocusRequester.requestFocus() }
+                    delay(100)
+                    runCatching { containerFocusRequester.requestFocus() }
                 }
             },
             onClose = {
