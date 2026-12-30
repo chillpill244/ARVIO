@@ -32,6 +32,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -322,93 +323,27 @@ fun PlayerScreen(
     }
 
     KeepScreenOn()
-    var isPlaying by remember { mutableStateOf(false) }
-    var isBuffering by remember { mutableStateOf(true) }
-    var hasPlaybackStarted by remember { mutableStateOf(false) }  // Track if playback has actually started
-    var showControls by remember { mutableStateOf(false) }
-    // Bumped on every key press while controls are visible so the auto-hide
-    // countdown restarts on each D-pad interaction instead of hiding mid-use.
-    var controlsInteractionTick by remember { mutableIntStateOf(0) }
-    // When controls are revealed by D-pad Down, initial focus goes to the
-    // first pill in the options row instead of the play/pause button.
-    var focusPillRowOnShow by remember { mutableStateOf(false) }
-    var currentPosition by remember { mutableLongStateOf(0L) }
-    var duration by remember { mutableLongStateOf(0L) }
-    var progress by remember { mutableFloatStateOf(0f) }
-
-    // Skip overlay state - shows +10/-10 without showing full controls
-    var skipAmount by remember { mutableIntStateOf(0) }
-    var showSkipOverlay by remember { mutableStateOf(false) }
-    var lastSkipTime by remember { mutableLongStateOf(0L) }
-    var skipStartPosition by remember { mutableLongStateOf(0L) }  // Position when skipping started
-    var skipPreviewPosition by remember { mutableLongStateOf(0L) }
-    var isControlScrubbing by remember { mutableStateOf(false) }
-    var scrubPreviewPosition by remember { mutableLongStateOf(0L) }
-    var controlsSeekJob by remember { mutableStateOf<Job?>(null) }
+    val transport = remember { PlayerTransportState() }
 
     // Volume state
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: android.media.AudioManager::class.java.getDeclaredConstructor().newInstance() }
-    var currentVolume by remember { mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)) }
+    val volumeState = remember { PlayerVolumeState(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)) }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
-    var showVolumeIndicator by remember { mutableStateOf(false) }
-    var showAspectIndicator by remember { mutableStateOf(false) }
-    var aspectIndicatorTrigger by remember { mutableIntStateOf(0) }
-    var isMuted by remember { mutableStateOf(false) }
-    var volumeBeforeMute by remember { mutableIntStateOf(currentVolume) }
 
     // Focus requesters for TV navigation
-    val playButtonFocusRequester = remember { FocusRequester() }
-    val trackbarFocusRequester = remember { FocusRequester() }
-    val subtitleButtonFocusRequester = remember { FocusRequester() }
-    val sourceButtonFocusRequester = remember { FocusRequester() }
-    val rewindButtonFocusRequester = remember { FocusRequester() }
-    val forwardButtonFocusRequester = remember { FocusRequester() }
-    val aspectButtonFocusRequester = remember { FocusRequester() }
-    val speedButtonFocusRequester = remember { FocusRequester() }
-    val nextEpisodeButtonFocusRequester = remember { FocusRequester() }
-    val containerFocusRequester = remember { FocusRequester() }
-    val skipIntroFocusRequester = remember { FocusRequester() }
-    val audioButtonFocusRequester = remember { FocusRequester() }
-    val pipButtonFocusRequester = remember { FocusRequester() }
+    val focusRequesters = remember { PlayerFocusRequesters() }
 
     // Focus state - 0=Play, 1=Subtitles
-    var focusedButton by remember { mutableIntStateOf(0) }
-    var showSubtitleMenu by remember { mutableStateOf(false) }
-    // Standalone audio-track picker, opened from its own pill (only shown when >1 audio track).
-    var showAudioMenu by remember { mutableStateOf(false) }
-    var audioMenuIndex by remember { mutableIntStateOf(0) }
-    // Playback speed picker (1x, 1.25x, 1.5x, 2x)
+    val menuState = remember { PlayerMenuState() }
     val playbackSpeedOptions = remember { listOf(1f, 1.25f, 1.5f, 2f) }
-    var playbackSpeed by remember { mutableFloatStateOf(1f) }
-    var showSpeedMenu by remember { mutableStateOf(false) }
-    var speedMenuIndex by remember { mutableIntStateOf(0) }
-    var showSourceMenu by remember { mutableStateOf(false) }
     // Post-episode "Up Next" prompt (issue #86). Shown on STATE_ENDED for TV shows:
     // a 10-second countdown lets the user Cancel or immediately Continue. On timeout we
     // advance to the next episode. Gated on the existing autoPlayNext profile setting —
     // when disabled we simply stay on the ended frame rather than advancing silently.
-    var showNextEpisodePrompt by remember { mutableStateOf(false) }
-    // Set when the user cancels the prompt so the ENDED-state tick loop doesn't
-    // immediately re-show it. Cleared when playback leaves STATE_ENDED (e.g. the
-    // user seeks back), so replaying the ending can surface the prompt again.
-    var nextEpisodePromptDismissed by remember { mutableStateOf(false) }
-    var pendingNextSeason by remember { mutableIntStateOf(0) }
-    var pendingNextEpisode by remember { mutableIntStateOf(0) }
-    var pendingNextAddonId by remember { mutableStateOf<String?>(null) }
-    var pendingNextSourceName by remember { mutableStateOf<String?>(null) }
-    var pendingNextBingeGroup by remember { mutableStateOf<String?>(null) }
-    var nextEpisodePromptButton by remember { mutableIntStateOf(0) } // 0 = next, 1 = cancel
+    val nextEpState = remember { PlayerNextEpisodeState() }
     var playerResizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var subtitleMenuTab by remember { mutableIntStateOf(0) } // 0 = Subtitles, 1 = Settings
-    var subtitleLangIndex by remember { mutableIntStateOf(0) }
-    var subtitleTrackIndex by remember { mutableIntStateOf(0) }
-    var subtitlePanelFocus by remember { mutableIntStateOf(0) } // 0=lang panel, 1=track panel
-    // In-player subtitle settings state (rendered as the "Settings" tab inside the Subs menu)
-    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Auto Sync, 1=Delay, 2=Size, 3=Vertical
-    var subtitleSyncOffsetMs by remember { mutableLongStateOf(0L) }
-    var subtitleSizePct by remember { mutableIntStateOf(100) }
-    var subtitleVerticalPct by remember {
-        mutableIntStateOf(when (uiState.subtitleOffset) {
+    val subUiState = remember {
+        PlayerSubtitleUiState(when (uiState.subtitleOffset) {
             "Bottom" -> 2; "Low" -> 8; "Medium" -> 15; "High" -> 25; else -> 8
         })
     }
@@ -470,27 +405,8 @@ fun PlayerScreen(
     }
 
     // Track stream selection time (for future diagnostics)
-    var streamSelectedTime by remember { mutableStateOf<Long?>(null) }
-    var playbackIssueReported by remember { mutableStateOf(false) }
-    var startupRecoverAttempted by remember { mutableStateOf(false) }
-    var startupHardFailureReported by remember { mutableStateOf(false) }
-    var startupSameSourceRetryCount by remember { mutableIntStateOf(0) }
-    var startupSameSourceRefreshAttempted by remember { mutableStateOf(false) }
-    var startupUrlLock by remember { mutableStateOf<String?>(null) }
-    var pendingStartupFailover by remember { mutableStateOf(false) }
-    var pendingStartupFailoverMessage by remember { mutableStateOf<String?>(null) }
-    var pendingStartupFailureRecorded by remember { mutableStateOf(false) }
-    var dvStartupFallbackStage by remember { mutableIntStateOf(0) } // 0=none, 1=HEVC forced, 2=AVC forced
-    var midPlaybackRecoveryAttempts by remember { mutableIntStateOf(0) }
-    var blackVideoRecoveryStage by remember { mutableIntStateOf(0) } // 0=none, 1=HEVC forced, 2=AVC forced
-    var blackVideoReadySinceMs by remember { mutableStateOf<Long?>(null) }
+    val recovery = remember { PlayerRecoveryState() }
     val heavyStartupMaxRetries = 1
-    var rebufferRecoverAttempted by remember { mutableStateOf(false) }
-    var longRebufferCount by remember { mutableIntStateOf(0) }
-    var autoAdvanceAttempts by remember { mutableIntStateOf(0) }
-    var triedStreamIndexes by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var isAutoAdvancing by remember { mutableStateOf(false) }
-    var lastProgressReportSecond by remember { mutableLongStateOf(-1L) }
     // Guard against accessing a released ExoPlayer from long-running coroutines (can crash on some devices).
     // AtomicBoolean gives cross-thread visibility; Compose state drives recomposition.
     val playerReleasedAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -544,9 +460,9 @@ fun PlayerScreen(
                 "Rewind 10s", "Rewind 10s", makeIntent(PIP_ACTION_REWIND, 10)
             ),
             RemoteAction(
-                vectorToDrawableIcon(if (isPlaying) pipPausePainter else pipPlayPainter),
-                if (isPlaying) "Pause" else "Play",
-                if (isPlaying) "Pause" else "Play",
+                vectorToDrawableIcon(if (transport.isPlaying) pipPausePainter else pipPlayPainter),
+                if (transport.isPlaying) "Pause" else "Play",
+                if (transport.isPlaying) "Pause" else "Play",
                 makeIntent(PIP_ACTION_PLAY_PAUSE, 11)
             ),
             RemoteAction(
@@ -577,7 +493,7 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     if (activity?.isInPictureInPictureMode == true) {
                         isInPipMode = true
-                        showControls = false
+                        transport.showControls = false
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> isInPipMode = false
@@ -589,7 +505,7 @@ fun PlayerScreen(
     }
 
     // Update PiP params when play/pause changes so the PiP overlay button stays in sync — touch only
-    LaunchedEffect(isInPipMode, isPlaying) {
+    LaunchedEffect(isInPipMode, transport.isPlaying) {
         if (isInPipMode && deviceType.isTouchDevice() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             buildPipParams()?.let { params -> activity?.setPictureInPictureParams(params) }
         }
@@ -597,21 +513,21 @@ fun PlayerScreen(
 
     // Load media
     LaunchedEffect(mediaType, mediaId, seasonNumber, episodeNumber, imdbId, preferredAddonId, preferredSourceName, preferredBingeGroup, startPositionMs) {
-        playbackIssueReported = false
-        startupRecoverAttempted = false
-        startupHardFailureReported = false
-        startupSameSourceRetryCount = 0
-        startupSameSourceRefreshAttempted = false
-        startupUrlLock = null
-        pendingStartupFailover = false
-        pendingStartupFailoverMessage = null
-        pendingStartupFailureRecorded = false
-        dvStartupFallbackStage = 0
-        rebufferRecoverAttempted = false
-        longRebufferCount = 0
-        autoAdvanceAttempts = 0
-        triedStreamIndexes = emptySet()
-        isAutoAdvancing = false
+        recovery.playbackIssueReported = false
+        recovery.startupRecoverAttempted = false
+        recovery.startupHardFailureReported = false
+        recovery.startupSameSourceRetryCount = 0
+        recovery.startupSameSourceRefreshAttempted = false
+        recovery.startupUrlLock = null
+        recovery.pendingStartupFailover = false
+        recovery.pendingStartupFailoverMessage = null
+        recovery.pendingStartupFailureRecorded = false
+        recovery.dvStartupFallbackStage = 0
+        recovery.rebufferRecoverAttempted = false
+        recovery.longRebufferCount = 0
+        recovery.autoAdvanceAttempts = 0
+        recovery.triedStreamIndexes = emptySet()
+        recovery.isAutoAdvancing = false
         userSelectedSourceManually = false
         viewModel.loadMedia(
             mediaType = mediaType,
@@ -635,24 +551,56 @@ fun PlayerScreen(
             viewModel.onFailoverAttempt(success = false)
             false
         } else {
-            val nextIndex = (1 until streams.size)
-                .map { offset -> (currentStreamIndex + offset) % streams.size }
-                .firstOrNull { idx ->
-                    val candidate = streams[idx]
-                    candidate.url?.isNotBlank() == true &&
-                        idx !in triedStreamIndexes &&
-                        (skipAddonId.isNullOrBlank() || candidate.addonId != skipAddonId) &&
-                        !viewModel.isPlaybackHostTemporarilyBad(candidate)
-                } ?: -1
+            // Always record the currently failing stream as tried so we never retry it.
+            val currentStream = uiState.selectedStream
+            val currentUrl = uiState.selectedStreamUrl
+            val currentMatchIdx = streams.indexOfFirst { s ->
+                (currentStream != null && s === currentStream) ||
+                    (!currentUrl.isNullOrBlank() && s.url == currentUrl)
+            }
+            val triedNow = buildSet {
+                addAll(recovery.triedStreamIndexes)
+                if (currentMatchIdx in streams.indices) add(currentMatchIdx)
+                if (currentStreamIndex in streams.indices) add(currentStreamIndex)
+            }
+            recovery.triedStreamIndexes = triedNow
+
+            // Rank remaining playable streams from best to worst using SmartStreamScorer
+            // so failover tries #2 best -> #3 best -> ... until one works.
+            val rankedIndices = viewModel.rankStreamsForAutoFailover(streams)
+                .mapNotNull { ranked ->
+                    streams.indexOfFirst { it === ranked || (it.url == ranked.url && it.source == ranked.source) }
+                        .takeIf { it >= 0 }
+                }
+                .distinct()
+                .ifEmpty { streams.indices.toList() }
+
+            val untriedPlayable = rankedIndices.filter { idx ->
+                val candidate = streams[idx]
+                !candidate.url.isNullOrBlank() &&
+                    !candidate.url.startsWith("magnet:", ignoreCase = true) &&
+                    idx !in triedNow
+            }
+
+            // Prefer healthy hosts and skip dead addons first; if every remaining link shares
+            // the same debrid CDN host, fall back to any untried link instead of giving up early.
+            val nextIndex = untriedPlayable.firstOrNull { idx ->
+                val candidate = streams[idx]
+                (skipAddonId.isNullOrBlank() || candidate.addonId != skipAddonId) &&
+                    !viewModel.isPlaybackHostTemporarilyBad(candidate)
+            } ?: untriedPlayable.firstOrNull { idx ->
+                skipAddonId.isNullOrBlank() || streams[idx].addonId != skipAddonId
+            } ?: untriedPlayable.firstOrNull() ?: -1
 
             if (nextIndex < 0) {
                 viewModel.onFailoverAttempt(success = false)
                 false
             } else {
                 viewModel.onFailoverAttempt(success = true)
-                autoAdvanceAttempts += 1
+                recovery.autoAdvanceAttempts += 1
                 playbackStartupDiag(
-                    "advancing source from index=$currentStreamIndex to index=$nextIndex " +
+                    "advancing source from index=$currentStreamIndex to nextBest index=$nextIndex " +
+                        "tried=${triedNow.size}/${streams.size} " +
                         "from=${uiState.selectedStream?.addonId}/${uiState.selectedStream?.quality}/${uiState.selectedStream?.size} " +
                         "to=${streams[nextIndex].addonId}/${streams[nextIndex].quality}/${streams[nextIndex].size}"
                 )
@@ -660,21 +608,21 @@ fun PlayerScreen(
                     viewModel.onSelectedStreamPlaybackFailure()
                 }
                 currentStreamIndex = nextIndex
-                triedStreamIndexes = triedStreamIndexes + nextIndex
+                recovery.triedStreamIndexes = triedNow + nextIndex
                 userSelectedSourceManually = false
-                playbackIssueReported = false
-                startupRecoverAttempted = false
-                startupHardFailureReported = false
-                startupSameSourceRetryCount = 0
-                startupSameSourceRefreshAttempted = false
-                startupUrlLock = null
-                pendingStartupFailover = false
-                pendingStartupFailoverMessage = null
-                pendingStartupFailureRecorded = false
-                dvStartupFallbackStage = 0
-                rebufferRecoverAttempted = false
-                longRebufferCount = 0
-                isAutoAdvancing = true
+                recovery.playbackIssueReported = false
+                recovery.startupRecoverAttempted = false
+                recovery.startupHardFailureReported = false
+                recovery.startupSameSourceRetryCount = 0
+                recovery.startupSameSourceRefreshAttempted = false
+                recovery.startupUrlLock = null
+                recovery.pendingStartupFailover = false
+                recovery.pendingStartupFailoverMessage = null
+                recovery.pendingStartupFailureRecorded = false
+                recovery.dvStartupFallbackStage = 0
+                recovery.rebufferRecoverAttempted = false
+                recovery.longRebufferCount = 0
+                recovery.isAutoAdvancing = true
                 viewModel.selectStream(streams[nextIndex])
                 true
             }
@@ -682,114 +630,52 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(
-        pendingStartupFailover,
+        recovery.pendingStartupFailover,
         uiState.streams,
         uiState.sourceSearchActive,
         uiState.streamSelectionNonce
     ) {
-        if (!pendingStartupFailover || hasPlaybackStarted || userSelectedSourceManually) {
+        if (!recovery.pendingStartupFailover || transport.hasPlaybackStarted || userSelectedSourceManually) {
             return@LaunchedEffect
         }
 
-        if (tryAdvanceToNextStream(recordCurrentFailure = !pendingStartupFailureRecorded)) {
+        if (tryAdvanceToNextStream(recordCurrentFailure = !recovery.pendingStartupFailureRecorded)) {
             return@LaunchedEffect
         }
 
         val sourceSearchStillActive = uiState.sourceSearchActive ||
             uiState.streamProgress != null ||
             !uiState.streamLoadPhase.isNullOrBlank()
-        if (!sourceSearchStillActive && !playbackIssueReported) {
-            playbackIssueReported = true
-            pendingStartupFailover = false
+        if (!sourceSearchStillActive && !recovery.playbackIssueReported) {
+            recovery.playbackIssueReported = true
+            recovery.pendingStartupFailover = false
             viewModel.reportPlaybackError(
-                pendingStartupFailoverMessage ?: "Source failed during startup. Try another source."
+                recovery.pendingStartupFailoverMessage ?: "Source failed during startup. Try another source."
             )
         }
     }
 
     fun markPlaybackStarted(reason: String) {
-        if (hasPlaybackStarted) return
-        hasPlaybackStarted = true
-        pendingStartupFailover = false
-        pendingStartupFailoverMessage = null
-        pendingStartupFailureRecorded = false
-        midPlaybackRecoveryAttempts = 0
-        val startupMs = streamSelectedTime?.let { startedAt ->
+        if (transport.hasPlaybackStarted) return
+        transport.hasPlaybackStarted = true
+        recovery.pendingStartupFailover = false
+        recovery.pendingStartupFailoverMessage = null
+        recovery.pendingStartupFailureRecorded = false
+        recovery.midPlaybackRecoveryAttempts = 0
+        val startupMs = recovery.streamSelectedTime?.let { startedAt ->
             (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
         } ?: 0L
         playbackStartupDiag(
-            "started reason=$reason startupMs=$startupMs retries=$startupSameSourceRetryCount refresh=$startupSameSourceRefreshAttempted failovers=$autoAdvanceAttempts"
+            "started reason=$reason startupMs=$startupMs retries=${recovery.startupSameSourceRetryCount} refresh=${recovery.startupSameSourceRefreshAttempted} failovers=${recovery.autoAdvanceAttempts}"
         )
         viewModel.onPlaybackStarted(
             startupMs = startupMs,
-            startupRetries = startupSameSourceRetryCount + if (startupSameSourceRefreshAttempted) 1 else 0,
-            autoFailovers = autoAdvanceAttempts
+            startupRetries = recovery.startupSameSourceRetryCount + if (recovery.startupSameSourceRefreshAttempted) 1 else 0,
+            autoFailovers = recovery.autoAdvanceAttempts
         )
     }
 
-    val baseRequestHeaders = remember {
-        mapOf(
-            "Accept" to "*/*",
-            "Accept-Encoding" to "identity",
-            "Connection" to "keep-alive"
-        )
-    }
-    val playbackCookieJar = remember { PlaybackCookieJar() }
-    val playbackHttpClient = remember(playbackCookieJar) {
-        OkHttpProvider.playbackClient.newBuilder()
-            .cookieJar(playbackCookieJar)
-            .build()
-    }
-    val httpDataSourceFactory = remember(playbackHttpClient) {
-        OkHttpDataSource.Factory(playbackHttpClient)
-            .setUserAgent(OkHttpProvider.userAgent)
-            .setDefaultRequestProperties(baseRequestHeaders)
-    }
-    val mediaCache = remember(context) { PlaybackCacheSingleton.getInstance(context) }
-    val cacheDataSourceFactory = remember(httpDataSourceFactory, mediaCache) {
-        CacheDataSource.Factory()
-            .setCache(mediaCache)
-            .setUpstreamDataSourceFactory(httpDataSourceFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-    }
-    // Non-cached factory for heavy/debrid progressive streams to avoid disk I/O bottleneck
-    val directProgressiveFactory = remember(httpDataSourceFactory) {
-        ProgressiveMediaSource.Factory(httpDataSourceFactory)
-    }
-    // File-based factory for local downloads — uses FileDataSource, not OkHttp
-    val localFileFactory = remember(context) {
-        ProgressiveMediaSource.Factory(DefaultDataSource.Factory(context))
-    }
-
-    // Protocol-specific media source factories for faster startup
-    val hlsFactory = remember(httpDataSourceFactory) {
-        HlsMediaSource.Factory(httpDataSourceFactory)
-            .setAllowChunklessPreparation(true)
-    }
-    // Offline HLS downloads: read-only view over the download cache (never write playback
-    // bytes into it); http upstream is a graceful fallback if a byte is missing from cache.
-    val offlineHlsDataSourceFactory = remember(httpDataSourceFactory) {
-        CacheDataSource.Factory()
-            .setCache(com.arflix.tv.util.DownloadCacheSingleton.getInstance(context))
-            .setUpstreamDataSourceFactory(httpDataSourceFactory)
-            .setCacheWriteDataSinkFactory(null)
-    }
-    val offlineHlsFactory = remember(offlineHlsDataSourceFactory) {
-        HlsMediaSource.Factory(offlineHlsDataSourceFactory)
-    }
-    // Subtitle rebuilds need DefaultMediaSourceFactory (HlsMediaSource.Factory ignores
-    // subtitle configurations). DefaultDataSource keeps file:// subtitles readable while
-    // the playlist/segments still come from the download cache.
-    val offlineHlsWithSubsFactory = remember(offlineHlsDataSourceFactory) {
-        DefaultMediaSourceFactory(DefaultDataSource.Factory(context, offlineHlsDataSourceFactory))
-    }
-    val dashFactory = remember(httpDataSourceFactory) {
-        DashMediaSource.Factory(httpDataSourceFactory)
-    }
-    val mediaSourceFactory = remember(httpDataSourceFactory) {
-        DefaultMediaSourceFactory(context)
-            .setDataSourceFactory(cacheDataSourceFactory)
-    }
+    val mediaFactories = remember(context) { PlayerMediaFactories(context) }
 
     // ExoPlayer - tuned for both small and very large (70GB+) files.
     // Byte cap is authoritative (prioritize size over time) so high-bitrate streams
@@ -854,7 +740,7 @@ fun PlayerScreen(
             .build()
 
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(mediaFactories.mediaSourceFactory)
             .setRenderersFactory(
                 aiRenderersFactory
                     // Use hardware decoders first; extension decoders only as fallback.
@@ -939,7 +825,7 @@ fun PlayerScreen(
                         // If playback was already running (has started), transient IO/timeout errors
                         // during seek or normal playback should attempt recovery by re-preparing
                         // at the current position instead of failing over to another source.
-                        if (hasPlaybackStarted) {
+                        if (transport.hasPlaybackStarted) {
                             val isTransientError =
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
@@ -947,11 +833,11 @@ fun PlayerScreen(
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_TIMEOUT ||
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
-                            if (isTransientError && midPlaybackRecoveryAttempts < 3) {
-                                midPlaybackRecoveryAttempts++
-                                val pos = currentPosition.coerceAtLeast(0L)
+                            if (isTransientError && recovery.midPlaybackRecoveryAttempts < 3) {
+                                recovery.midPlaybackRecoveryAttempts++
+                                val pos = transport.currentPosition.coerceAtLeast(0L)
                                 val wasPlaying = playWhenReady
-                                if (midPlaybackRecoveryAttempts <= 1) {
+                                if (recovery.midPlaybackRecoveryAttempts <= 1) {
                                     // Light recovery: re-seek without re-reading container headers
                                     seekTo(pos)
                                 } else {
@@ -982,9 +868,9 @@ fun PlayerScreen(
 
                         if (isSourceError) {
                             val sourceLikelyDv = isLikelyDolbyVisionStream(latestUiState.selectedStream)
-                            if (!hasPlaybackStarted && sourceLikelyDv && dvStartupFallbackStage < 2) {
+                            if (!transport.hasPlaybackStarted && sourceLikelyDv && recovery.dvStartupFallbackStage < 2) {
                                 val selector = this@apply.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-                                val preferredMime = if (dvStartupFallbackStage == 0) {
+                                val preferredMime = if (recovery.dvStartupFallbackStage == 0) {
                                     MimeTypes.VIDEO_H265
                                 } else {
                                     MimeTypes.VIDEO_H264
@@ -996,7 +882,7 @@ fun PlayerScreen(
                                         .setExceedVideoConstraintsIfNecessary(allowExceedCodecCapabilities)
                                         .build()
                                 }
-                                dvStartupFallbackStage += 1
+                                recovery.dvStartupFallbackStage += 1
                                 val keepPlaying = this@apply.playWhenReady
                                 this@apply.stop()
                                 this@apply.prepare()
@@ -1025,16 +911,16 @@ fun PlayerScreen(
                                     isTimeoutError
 
                             // For heavy sources, retry same source first instead of failing immediately.
-                            if (!hasPlaybackStarted && heavy && isTimeoutError && startupSameSourceRetryCount < heavyStartupMaxRetries) {
-                                startupSameSourceRetryCount += 1
+                            if (!transport.hasPlaybackStarted && heavy && isTimeoutError && recovery.startupSameSourceRetryCount < heavyStartupMaxRetries) {
+                                recovery.startupSameSourceRetryCount += 1
                                 val wasPlaying = playWhenReady
                                 stop()
                                 prepare()
                                 playWhenReady = wasPlaying
                                 return
                             }
-                            if (!hasPlaybackStarted && isTransientStartupReadError && startupSameSourceRetryCount < 1) {
-                                startupSameSourceRetryCount += 1
+                            if (!transport.hasPlaybackStarted && isTransientStartupReadError && recovery.startupSameSourceRetryCount < 1) {
+                                recovery.startupSameSourceRetryCount += 1
                                 val player = this@apply
                                 val wasPlaying = player.playWhenReady
                                 playbackStartupDiag(
@@ -1043,7 +929,7 @@ fun PlayerScreen(
                                 )
                                 coroutineScope.launch {
                                     delay(650)
-                                    if (!playerReleasedAtomic.get() && !hasPlaybackStarted && latestUiState.selectedStreamUrl != null) {
+                                    if (!playerReleasedAtomic.get() && !transport.hasPlaybackStarted && latestUiState.selectedStreamUrl != null) {
                                         runCatching {
                                             player.stop()
                                             player.prepare()
@@ -1053,10 +939,10 @@ fun PlayerScreen(
                                 }
                                 return
                             }
-                            if (!hasPlaybackStarted && heavy && isTimeoutError) {
+                            if (!transport.hasPlaybackStarted && heavy && isTimeoutError) {
                                 // One-time full re-resolve of same source to refresh debrid URL/headers.
-                                if (!startupSameSourceRefreshAttempted) {
-                                    startupSameSourceRefreshAttempted = true
+                                if (!recovery.startupSameSourceRefreshAttempted) {
+                                    recovery.startupSameSourceRefreshAttempted = true
                                     latestUiState.selectedStream?.let { viewModel.selectStream(it, this@apply.currentPosition) }
                                     return
                                 }
@@ -1071,7 +957,7 @@ fun PlayerScreen(
                                 "unable to resolve host" in timeoutMessage ||
                                 "no address associated with hostname" in timeoutMessage
                             val deadAddonId = if (isDnsFailure) latestUiState.selectedStream?.addonId else null
-                            if (!hasPlaybackStarted &&
+                            if (!transport.hasPlaybackStarted &&
                                 allowStartupSourceFallback &&
                                 !userSelectedSourceManually &&
                                 tryAdvanceToNextStream(deadAddonId)
@@ -1081,15 +967,15 @@ fun PlayerScreen(
                             val sourceSearchStillActive = latestUiState.sourceSearchActive ||
                                 latestUiState.streamProgress != null ||
                                 !latestUiState.streamLoadPhase.isNullOrBlank()
-                            if (!hasPlaybackStarted &&
+                            if (!transport.hasPlaybackStarted &&
                                 allowStartupSourceFallback &&
                                 !userSelectedSourceManually &&
                                 sourceSearchStillActive
                             ) {
-                                pendingStartupFailover = true
-                                pendingStartupFailoverMessage = playbackErrorMessageFor(error, hasPlaybackStarted)
-                                if (!pendingStartupFailureRecorded) {
-                                    pendingStartupFailureRecorded = true
+                                recovery.pendingStartupFailover = true
+                                recovery.pendingStartupFailoverMessage = playbackErrorMessageFor(error, transport.hasPlaybackStarted)
+                                if (!recovery.pendingStartupFailureRecorded) {
+                                    recovery.pendingStartupFailureRecorded = true
                                     viewModel.onSelectedStreamPlaybackFailure()
                                 }
                                 playbackStartupDiag(
@@ -1098,10 +984,10 @@ fun PlayerScreen(
                                 )
                                 return
                             }
-                            if (!playbackIssueReported) {
-                                playbackIssueReported = true
+                            if (!recovery.playbackIssueReported) {
+                                recovery.playbackIssueReported = true
                                 viewModel.onSelectedStreamPlaybackFailure()
-                                viewModel.reportPlaybackError(playbackErrorMessageFor(error, hasPlaybackStarted))
+                                viewModel.reportPlaybackError(playbackErrorMessageFor(error, transport.hasPlaybackStarted))
                             }
                         }
                     }
@@ -1251,36 +1137,36 @@ fun PlayerScreen(
             return@queueSeek
         }
         if (playerReleased) return@queueSeek
-        val basePosition = if (isControlScrubbing) {
-            scrubPreviewPosition
+        val basePosition = if (transport.isControlScrubbing) {
+            transport.scrubPreviewPosition
         } else {
             exoPlayer.currentPosition.coerceAtLeast(0L)
         }
         val unclamped = (basePosition + deltaMs).coerceAtLeast(0L)
-        val targetPosition = if (duration > 0L) unclamped.coerceAtMost(duration) else unclamped
-        scrubPreviewPosition = targetPosition
-        isControlScrubbing = true
-        controlsSeekJob?.cancel()
-        controlsSeekJob = coroutineScope.launch {
+        val targetPosition = if (transport.duration > 0L) unclamped.coerceAtMost(transport.duration) else unclamped
+        transport.scrubPreviewPosition = targetPosition
+        transport.isControlScrubbing = true
+        transport.controlsSeekJob?.cancel()
+        transport.controlsSeekJob = coroutineScope.launch {
             delay(260)
             if (!playerReleased) {
-                exoPlayer.seekTo(scrubPreviewPosition)
+                exoPlayer.seekTo(transport.scrubPreviewPosition)
             }
-            isControlScrubbing = false
+            transport.isControlScrubbing = false
         }
     }
 
     val commitControlsSeekNow: () -> Unit = commitSeek@{
         if (isCasting) {
-            castManager.seekTo(scrubPreviewPosition)
-            isControlScrubbing = false
+            castManager.seekTo(transport.scrubPreviewPosition)
+            transport.isControlScrubbing = false
             return@commitSeek
         }
         if (playerReleased) return@commitSeek
-        if (isControlScrubbing) {
-            controlsSeekJob?.cancel()
-            exoPlayer.seekTo(scrubPreviewPosition)
-            isControlScrubbing = false
+        if (transport.isControlScrubbing) {
+            transport.controlsSeekJob?.cancel()
+            exoPlayer.seekTo(transport.scrubPreviewPosition)
+            transport.isControlScrubbing = false
         }
     }
 
@@ -1325,13 +1211,13 @@ fun PlayerScreen(
         while (true) {
             val pos = castManager.getApproximatePosition()
             if (pos > 0L) lastCastPositionMs = pos
-            currentPosition = pos
+            transport.currentPosition = pos
             val remoteDuration = castManager.getApproximateDuration()
-            if (remoteDuration > 0L) duration = remoteDuration
-            progress = if (duration > 0L) {
-                (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+            if (remoteDuration > 0L) transport.duration = remoteDuration
+            transport.progress = if (transport.duration > 0L) {
+                (transport.currentPosition.toFloat() / transport.duration.toFloat()).coerceIn(0f, 1f)
             } else 0f
-            isPlaying = castManager.isRemotePlaying()
+            transport.isPlaying = castManager.isRemotePlaying()
             delay(500)
         }
     }
@@ -1411,12 +1297,12 @@ fun PlayerScreen(
         }
         if (idx >= 0) {
             currentStreamIndex = idx
-            if (isAutoAdvancing) {
-                triedStreamIndexes = triedStreamIndexes + idx
-                isAutoAdvancing = false
+            if (recovery.isAutoAdvancing) {
+                recovery.triedStreamIndexes = recovery.triedStreamIndexes + idx
+                recovery.isAutoAdvancing = false
             } else {
-                triedStreamIndexes = setOf(idx)
-                autoAdvanceAttempts = 0
+                recovery.triedStreamIndexes = setOf(idx)
+                recovery.autoAdvanceAttempts = 0
             }
         }
     }
@@ -1430,13 +1316,13 @@ fun PlayerScreen(
         }
         if (url != null) {
             // Track when stream was selected (before any blocking probes)
-            streamSelectedTime = System.currentTimeMillis()
-            val prepareStartMs = streamSelectedTime ?: System.currentTimeMillis()
+            recovery.streamSelectedTime = System.currentTimeMillis()
+            val prepareStartMs = recovery.streamSelectedTime ?: System.currentTimeMillis()
             bufferingStartTime = null
-            hasPlaybackStarted = false  // Reset for new stream
-            playbackIssueReported = false
-            rebufferRecoverAttempted = false
-            longRebufferCount = 0
+            transport.hasPlaybackStarted = false  // Reset for new stream
+            recovery.playbackIssueReported = false
+            recovery.rebufferRecoverAttempted = false
+            recovery.longRebufferCount = 0
             ArflixApplication.trimImageMemory()
 
             val streamHeaders = uiState.selectedStream
@@ -1460,28 +1346,28 @@ fun PlayerScreen(
                         launch(kotlinx.coroutines.Dispatchers.IO) {
                             com.arflix.tv.util.FrameRateUtils.detectFrameRateCached(
                                 sourceUrl = url,
-                                headers = baseRequestHeaders + streamHeaders
+                                headers = mediaFactories.baseRequestHeaders + streamHeaders
                             )
                         }
                     }
                 }
             }
 
-            val isNewStartupSource = startupUrlLock != url
+            val isNewStartupSource = recovery.startupUrlLock != url
             if (isNewStartupSource) {
-                startupUrlLock = url
-                startupRecoverAttempted = false
-                startupHardFailureReported = false
-                startupSameSourceRetryCount = 0
-                startupSameSourceRefreshAttempted = false
-                pendingStartupFailover = false
-                pendingStartupFailoverMessage = null
-                pendingStartupFailureRecorded = false
-                dvStartupFallbackStage = 0
-                blackVideoRecoveryStage = 0
-                blackVideoReadySinceMs = null
+                recovery.startupUrlLock = url
+                recovery.startupRecoverAttempted = false
+                recovery.startupHardFailureReported = false
+                recovery.startupSameSourceRetryCount = 0
+                recovery.startupSameSourceRefreshAttempted = false
+                recovery.pendingStartupFailover = false
+                recovery.pendingStartupFailoverMessage = null
+                recovery.pendingStartupFailureRecorded = false
+                recovery.dvStartupFallbackStage = 0
+                recovery.blackVideoRecoveryStage = 0
+                recovery.blackVideoReadySinceMs = null
             }
-            httpDataSourceFactory.setDefaultRequestProperties(baseRequestHeaders + streamHeaders)
+            mediaFactories.httpDataSourceFactory.setDefaultRequestProperties(mediaFactories.baseRequestHeaders + streamHeaders)
 
             // Track when stream was selected
             // (Moved up before frame rate probe)
@@ -1504,17 +1390,17 @@ fun PlayerScreen(
             val isRemoteHttp = urlLower.startsWith("http://") || urlLower.startsWith("https://")
             val mediaSource: MediaSource = when {
                 latestUiState.isOfflineHls ->
-                    offlineHlsFactory.createMediaSource(mediaItem)
+                    mediaFactories.offlineHlsFactory.createMediaSource(mediaItem)
                 urlLower.startsWith("file://") ->
-                    localFileFactory.createMediaSource(mediaItem)
+                    mediaFactories.localFileFactory.createMediaSource(mediaItem)
                 urlLower.contains(".m3u8") || urlLower.contains("/hls") || urlLower.contains("format=hls") ->
-                    hlsFactory.createMediaSource(mediaItem)
+                    mediaFactories.hlsFactory.createMediaSource(mediaItem)
                 urlLower.contains(".mpd") || urlLower.contains("/dash") || urlLower.contains("format=dash") ->
-                    dashFactory.createMediaSource(mediaItem)
+                    mediaFactories.dashFactory.createMediaSource(mediaItem)
                 isHeavy || isRemoteHttp ->
                     // Bypass disk cache for large/debrid progressive streams to avoid I/O bottleneck
-                    directProgressiveFactory.createMediaSource(mediaItem)
-                else -> mediaSourceFactory.createMediaSource(mediaItem)
+                    mediaFactories.directProgressiveFactory.createMediaSource(mediaItem)
+                else -> mediaFactories.mediaSourceFactory.createMediaSource(mediaItem)
             }
 
             // Source-switch hardening: stop+clear before loading next source.
@@ -1577,7 +1463,7 @@ fun PlayerScreen(
 
     // When subtitle selection changes, rebuild MediaItem with just the selected subtitle.
     // This avoids loading all 30+ subtitle files and fixes non-English encoding issues.
-    LaunchedEffect(uiState.selectedSubtitle, uiState.subtitleSelectionNonce, hasPlaybackStarted) {
+    LaunchedEffect(uiState.selectedSubtitle, uiState.subtitleSelectionNonce, transport.hasPlaybackStarted) {
         if (playerReleased) return@LaunchedEffect
         val subtitle = uiState.selectedSubtitle
         val url = uiState.selectedStreamUrl ?: return@LaunchedEffect
@@ -1592,7 +1478,7 @@ fun PlayerScreen(
             return@LaunchedEffect
         }
 
-        if (!hasPlaybackStarted) {
+        if (!transport.hasPlaybackStarted) {
             return@LaunchedEffect
         }
 
@@ -1617,7 +1503,7 @@ fun PlayerScreen(
 
         // External subtitle: rebuild media source with just this one subtitle
         if (subtitle.url.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
-            val currentPosition = exoPlayer.currentPosition
+            val savedPosition = exoPlayer.currentPosition
             val wasPlaying = exoPlayer.isPlaying
             val subtitleConfigs = buildExternalSubtitleConfigurations(listOf(subtitle))
 
@@ -1633,7 +1519,7 @@ fun PlayerScreen(
                     .setUri(Uri.parse(url))
                     .setSubtitleConfigurations(subtitleConfigs)
                     .build()
-                exoPlayer.setMediaSource(localMediaSourceFactory.createMediaSource(mediaItem), currentPosition)
+                exoPlayer.setMediaSource(localMediaSourceFactory.createMediaSource(mediaItem), savedPosition)
             } else {
                 val mediaItemBuilder = MediaItem.Builder()
                     .setUri(Uri.parse(url))
@@ -1646,11 +1532,11 @@ fun PlayerScreen(
                     // setMediaItem would route through the player's default factory and
                     // stream from the network instead of the download cache.
                     exoPlayer.setMediaSource(
-                        offlineHlsWithSubsFactory.createMediaSource(mediaItem),
-                        currentPosition
+                        mediaFactories.offlineHlsWithSubsFactory.createMediaSource(mediaItem),
+                        savedPosition
                     )
                 } else {
-                    exoPlayer.setMediaItem(mediaItem, currentPosition)
+                    exoPlayer.setMediaItem(mediaItem, savedPosition)
                 }
             }
             exoPlayer.prepare()
@@ -1702,22 +1588,22 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(exoPlayer, playbackSpeed) {
-        runCatching { exoPlayer.setPlaybackSpeed(playbackSpeed) }
+    LaunchedEffect(exoPlayer, menuState.playbackSpeed) {
+        runCatching { exoPlayer.setPlaybackSpeed(menuState.playbackSpeed) }
     }
 
     // Auto-hide controls and return focus to container.
     // controlsInteractionTick restarts the countdown on every key press while
     // the controls are visible (D-pad navigation/clicks are consumed by the
     // focused buttons and never reach the container's onKeyEvent).
-    LaunchedEffect(showControls, isPlaying, isCasting, controlsInteractionTick) {
-        if (showControls && isPlaying && !isCasting && !showSubtitleMenu && !showSourceMenu && !showAudioMenu && !showSpeedMenu) {
+    LaunchedEffect(transport.showControls, transport.isPlaying, isCasting, transport.controlsInteractionTick) {
+        if (transport.showControls && transport.isPlaying && !isCasting && !menuState.showSubtitleMenu && !menuState.showSourceMenu && !menuState.showAudioMenu && !menuState.showSpeedMenu) {
             delay(5000)
-            showControls = false
+            transport.showControls = false
             // Return focus to container so it can receive key events
             delay(100)
             try {
-                containerFocusRequester.requestFocus()
+                focusRequesters.container.requestFocus()
             } catch (_: Exception) {}
         }
     }
@@ -1752,13 +1638,13 @@ fun PlayerScreen(
     }
 
     // Sync in-player subtitle delay with the renderer factory (microseconds = ms * 1000)
-    LaunchedEffect(subtitleSyncOffsetMs) {
-        aiRenderersFactory.syncOffsetUs.set(subtitleSyncOffsetMs * 1000L)
+    LaunchedEffect(subUiState.syncOffsetMs) {
+        aiRenderersFactory.syncOffsetUs.set(subUiState.syncOffsetMs * 1000L)
     }
 
     // When cast starts: keep controls permanently visible.
     LaunchedEffect(isCasting) {
-        if (isCasting) showControls = true
+        if (isCasting) transport.showControls = true
     }
 
     // Request focus on play button when controls are shown — unless they were
@@ -1770,18 +1656,18 @@ fun PlayerScreen(
     // only composed while not buffering — on first load the request would
     // otherwise fire too early, fail silently, and never retry, leaving the
     // controls visible with no focus anywhere.
-    val controlsAvailable = hasPlaybackStarted || uiState.streams.isNotEmpty() || uiState.selectedStreamUrl != null
-    LaunchedEffect(showControls, controlsAvailable, hasPlaybackStarted, isBuffering, showSubtitleMenu, showSourceMenu, showAudioMenu, showSpeedMenu, uiState.error) {
-        if (showControls && controlsAvailable &&
-            !showSubtitleMenu && !showSourceMenu && !showAudioMenu && !showSpeedMenu && uiState.error == null
+    val controlsAvailable = transport.hasPlaybackStarted || uiState.streams.isNotEmpty() || uiState.selectedStreamUrl != null
+    LaunchedEffect(transport.showControls, controlsAvailable, transport.hasPlaybackStarted, transport.isBuffering, menuState.showSubtitleMenu, menuState.showSourceMenu, menuState.showAudioMenu, menuState.showSpeedMenu, uiState.error) {
+        if (transport.showControls && controlsAvailable &&
+            !menuState.showSubtitleMenu && !menuState.showSourceMenu && !menuState.showAudioMenu && !menuState.showSpeedMenu && uiState.error == null
         ) {
-            delay(if (hasPlaybackStarted && !isBuffering) 300 else 150)
+            delay(if (transport.hasPlaybackStarted && !transport.isBuffering) 300 else 150)
             val target = when {
-                focusPillRowOnShow -> subtitleButtonFocusRequester
-                !hasPlaybackStarted || isBuffering -> sourceButtonFocusRequester
-                else -> playButtonFocusRequester
+                transport.focusPillRowOnShow -> focusRequesters.subtitle
+                !transport.hasPlaybackStarted || transport.isBuffering -> focusRequesters.source
+                else -> focusRequesters.play
             }
-            focusPillRowOnShow = false
+            transport.focusPillRowOnShow = false
             // Retry briefly: the focus node may not be attached yet right
             // after the AnimatedVisibility enter, making requestFocus() throw.
             repeat(4) {
@@ -1792,52 +1678,52 @@ fun PlayerScreen(
     }
 
     // Auto-hide skip overlay and reset - use lastSkipTime as key to restart on each skip
-    LaunchedEffect(lastSkipTime) {
-        if (showSkipOverlay && lastSkipTime > 0) {
+    LaunchedEffect(transport.lastSkipTime) {
+        if (transport.showSkipOverlay && transport.lastSkipTime > 0) {
             delay(1500)
-            showSkipOverlay = false
-            skipAmount = 0
-            skipStartPosition = 0L
-            skipPreviewPosition = 0L
+            transport.showSkipOverlay = false
+            transport.skipAmount = 0
+            transport.skipStartPosition = 0L
+            transport.skipPreviewPosition = 0L
         }
     }
 
     // Auto-hide volume indicator
-    LaunchedEffect(aspectIndicatorTrigger) {
-        if (aspectIndicatorTrigger > 0) {
-            showAspectIndicator = true
+    LaunchedEffect(volumeState.aspectIndicatorTrigger) {
+        if (volumeState.aspectIndicatorTrigger > 0) {
+            volumeState.showAspectIndicator = true
             kotlinx.coroutines.delay(1200)
-            showAspectIndicator = false
+            volumeState.showAspectIndicator = false
         }
     }
-    LaunchedEffect(showVolumeIndicator) {
-        if (showVolumeIndicator) {
+    LaunchedEffect(volumeState.showVolumeIndicator) {
+        if (volumeState.showVolumeIndicator) {
             kotlinx.coroutines.delay(1500)
-            showVolumeIndicator = false
+            volumeState.showVolumeIndicator = false
         }
     }
 
     // Volume helpers
     fun adjustVolume(direction: Int) {
-        val newVolume = (currentVolume + direction).coerceIn(0, maxVolume)
+        val newVolume = (volumeState.currentVolume + direction).coerceIn(0, maxVolume)
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVolume, 0)
-        currentVolume = newVolume
-        isMuted = newVolume == 0
-        showVolumeIndicator = true
+        volumeState.currentVolume = newVolume
+        volumeState.isMuted = newVolume == 0
+        volumeState.showVolumeIndicator = true
     }
 
     fun toggleMute() {
-        if (isMuted) {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volumeBeforeMute, 0)
-            currentVolume = volumeBeforeMute
-            isMuted = false
+        if (volumeState.isMuted) {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volumeState.volumeBeforeMute, 0)
+            volumeState.currentVolume = volumeState.volumeBeforeMute
+            volumeState.isMuted = false
         } else {
-            volumeBeforeMute = currentVolume
+            volumeState.volumeBeforeMute = volumeState.currentVolume
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            currentVolume = 0
-            isMuted = true
+            volumeState.currentVolume = 0
+            volumeState.isMuted = true
         }
-        showVolumeIndicator = true
+        volumeState.showVolumeIndicator = true
     }
 
     // Update progress periodically
@@ -1845,37 +1731,37 @@ fun PlayerScreen(
         while (!playerReleasedAtomic.get()) {
             if (playerReleasedAtomic.get()) break
             if (isCasting) { delay(500); continue }
-            currentPosition = runCatching { exoPlayer.currentPosition }.getOrDefault(currentPosition)
-            viewModel.onPlaybackPosition(currentPosition)
+            transport.currentPosition = runCatching { exoPlayer.currentPosition }.getOrDefault(transport.currentPosition)
+            viewModel.onPlaybackPosition(transport.currentPosition)
             val rawDuration = exoPlayer.duration
-            duration = if (rawDuration > 0L && rawDuration != C.TIME_UNSET) rawDuration else 0L
-            progress = if (duration > 0L) {
-                (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+            transport.duration = if (rawDuration > 0L && rawDuration != C.TIME_UNSET) rawDuration else 0L
+            transport.progress = if (transport.duration > 0L) {
+                (transport.currentPosition.toFloat() / transport.duration.toFloat()).coerceIn(0f, 1f)
             } else {
                 0f
             }
-            isPlaying = exoPlayer.isPlaying
-            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            transport.isPlaying = exoPlayer.isPlaying
+            transport.isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
 
             // Buffering watchdog - detect long buffering but do not force a source error popup.
-            if (isBuffering && hasPlaybackStarted) {
+            if (transport.isBuffering && transport.hasPlaybackStarted) {
                 if (bufferingStartTime == null) {
                     bufferingStartTime = System.currentTimeMillis()
                 } else {
                     val bufferingDuration = System.currentTimeMillis() - (bufferingStartTime ?: 0L)
                     if (bufferingDuration > bufferingTimeoutMs) {
                         bufferingStartTime = null
-                        longRebufferCount += 1
+                        recovery.longRebufferCount += 1
                         viewModel.onLongRebufferDetected()
                         if (allowMidPlaybackSourceFallback &&
                             !userSelectedSourceManually &&
-                            longRebufferCount >= 1 &&
+                            recovery.longRebufferCount >= 1 &&
                             tryAdvanceToNextStream()
                         ) {
                             continue
                         }
-                        if (!rebufferRecoverAttempted) {
-                            rebufferRecoverAttempted = true
+                        if (!recovery.rebufferRecoverAttempted) {
+                            recovery.rebufferRecoverAttempted = true
                             // Avoid hard re-prepare loops that can worsen long-form buffering.
                             // Nudge playback state only; let load control continue buffering.
                             exoPlayer.playWhenReady = true
@@ -1885,18 +1771,18 @@ fun PlayerScreen(
             } else {
                 bufferingStartTime = null
                 if (exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
-                    longRebufferCount = 0
+                    recovery.longRebufferCount = 0
                 }
             }
 
             // Initial startup watchdog: while first frame has not really started, enforce bounded startup.
-            val startupPending = uiState.selectedStreamUrl != null && !hasPlaybackStarted
+            val startupPending = uiState.selectedStreamUrl != null && !transport.hasPlaybackStarted
             if (startupPending) {
-                val selectedAt = streamSelectedTime ?: System.currentTimeMillis()
+                val selectedAt = recovery.streamSelectedTime ?: System.currentTimeMillis()
                 val startupBufferDuration = System.currentTimeMillis() - selectedAt
                 val isHeavyStartupSource = isLikelyHeavyStream(uiState.selectedStream)
-                if (!startupRecoverAttempted && startupBufferDuration > initialBufferingTimeoutMs) {
-                    startupRecoverAttempted = true
+                if (!recovery.startupRecoverAttempted && startupBufferDuration > initialBufferingTimeoutMs) {
+                    recovery.startupRecoverAttempted = true
                     playbackStartupDiag(
                         "startup timeout elapsedMs=$startupBufferDuration state=${exoPlayer.playbackState} " +
                             "isPlaying=${exoPlayer.isPlaying} heavy=$isHeavyStartupSource manual=$userSelectedSourceManually"
@@ -1907,10 +1793,10 @@ fun PlayerScreen(
                 }
                 val hardTimeoutMs = (initialBufferingTimeoutMs + if (isHeavyStartupSource) 12_000L else 8_000L)
                     .coerceAtMost(45_000L)
-                if (!startupHardFailureReported && startupBufferDuration > hardTimeoutMs) {
+                if (!recovery.startupHardFailureReported && startupBufferDuration > hardTimeoutMs) {
                     playbackStartupDiag(
                         "hard startup timeout elapsedMs=$startupBufferDuration hardTimeoutMs=$hardTimeoutMs " +
-                            "state=${exoPlayer.playbackState} failovers=$autoAdvanceAttempts"
+                            "state=${exoPlayer.playbackState} failovers=${recovery.autoAdvanceAttempts}"
                     )
                     if (allowStartupSourceFallback &&
                         !userSelectedSourceManually &&
@@ -1918,11 +1804,11 @@ fun PlayerScreen(
                     ) {
                         continue
                     }
-                    startupHardFailureReported = true
-                    playbackIssueReported = true
+                    recovery.startupHardFailureReported = true
+                    recovery.playbackIssueReported = true
                     viewModel.onSelectedStreamPlaybackFailure()
                     viewModel.reportPlaybackError(
-                        if (autoAdvanceAttempts > 0 || startupSameSourceRetryCount > 0) {
+                        if (recovery.autoAdvanceAttempts > 0 || recovery.startupSameSourceRetryCount > 0) {
                             "Source did not start after retries. Try another source."
                         } else {
                             "Source did not start in time. Try another source."
@@ -1945,14 +1831,14 @@ fun PlayerScreen(
                     hasVideoTrack &&
                     !hasVideoOutput
             if (blackVideoState) {
-                if (blackVideoReadySinceMs == null) {
-                    blackVideoReadySinceMs = System.currentTimeMillis()
+                if (recovery.blackVideoReadySinceMs == null) {
+                    recovery.blackVideoReadySinceMs = System.currentTimeMillis()
                 } else {
-                    val stuckMs = System.currentTimeMillis() - (blackVideoReadySinceMs ?: 0L)
-                    val thresholdMs = if (blackVideoRecoveryStage == 0) 6_500L else 9_000L
-                    if (stuckMs >= thresholdMs && blackVideoRecoveryStage < 2) {
+                    val stuckMs = System.currentTimeMillis() - (recovery.blackVideoReadySinceMs ?: 0L)
+                    val thresholdMs = if (recovery.blackVideoRecoveryStage == 0) 6_500L else 9_000L
+                    if (stuckMs >= thresholdMs && recovery.blackVideoRecoveryStage < 2) {
                         val selector = exoPlayer.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-                        val preferredMime = if (blackVideoRecoveryStage == 0) {
+                        val preferredMime = if (recovery.blackVideoRecoveryStage == 0) {
                             MimeTypes.VIDEO_H265
                         } else {
                             MimeTypes.VIDEO_H264
@@ -1969,16 +1855,16 @@ fun PlayerScreen(
                         exoPlayer.seekTo(resumeAt)
                         exoPlayer.prepare()
                         exoPlayer.playWhenReady = keepPlaying
-                        blackVideoRecoveryStage += 1
-                        blackVideoReadySinceMs = System.currentTimeMillis()
+                        recovery.blackVideoRecoveryStage += 1
+                        recovery.blackVideoReadySinceMs = System.currentTimeMillis()
                     }
                 }
             } else {
-                blackVideoReadySinceMs = null
+                recovery.blackVideoReadySinceMs = null
             }
 
             // Mark playback as started as soon as the player is actually playing.
-            if (!hasPlaybackStarted &&
+            if (!transport.hasPlaybackStarted &&
                 exoPlayer.playbackState == Player.STATE_READY &&
                 exoPlayer.isPlaying &&
                 (!hasVideoTrack || hasVideoOutput)
@@ -1986,17 +1872,17 @@ fun PlayerScreen(
                 markPlaybackStarted("ready_playing_poll")
             }
 
-            if (currentPosition > 0 && duration > 0) {
-                val currentSecond = (currentPosition / 1000L).coerceAtLeast(0L)
+            if (transport.currentPosition > 0 && transport.duration > 0) {
+                val currentSecond = (transport.currentPosition / 1000L).coerceAtLeast(0L)
                 val shouldReport =
-                    (!exoPlayer.isPlaying && currentSecond != lastProgressReportSecond) ||
-                        (exoPlayer.isPlaying && (lastProgressReportSecond < 0L || currentSecond - lastProgressReportSecond >= 3L))
+                    (!exoPlayer.isPlaying && currentSecond != recovery.lastProgressReportSecond) ||
+                        (exoPlayer.isPlaying && (recovery.lastProgressReportSecond < 0L || currentSecond - recovery.lastProgressReportSecond >= 3L))
                 if (shouldReport) {
-                    lastProgressReportSecond = currentSecond
-                    val progressPercent = (currentPosition.toFloat() / duration.toFloat() * 100).toInt()
+                    recovery.lastProgressReportSecond = currentSecond
+                    val progressPercent = (transport.currentPosition.toFloat() / transport.duration.toFloat() * 100).toInt()
                     viewModel.saveProgress(
-                        currentPosition,
-                        duration,
+                        transport.currentPosition,
+                        transport.duration,
                         progressPercent,
                         isPlaying = exoPlayer.isPlaying,
                         playbackState = exoPlayer.playbackState
@@ -2009,33 +1895,33 @@ fun PlayerScreen(
             // 10-second countdown that auto-advances (or lets the user cancel / continue
             // immediately). Gated on the profile's autoPlayNext setting — when disabled we
             // stay on the ended frame rather than silently advancing. Only trigger once per
-            // session (showNextEpisodePrompt guard) to avoid re-triggering on tick loops.
-            if (exoPlayer.playbackState != Player.STATE_ENDED && nextEpisodePromptDismissed) {
-                nextEpisodePromptDismissed = false
+            // session (nextEpState.showPrompt guard) to avoid re-triggering on tick loops.
+            if (exoPlayer.playbackState != Player.STATE_ENDED && nextEpState.dismissed) {
+                nextEpState.dismissed = false
             }
             if (exoPlayer.playbackState == Player.STATE_ENDED &&
                 mediaType == MediaType.TV &&
-                !showNextEpisodePrompt &&
-                !nextEpisodePromptDismissed &&
-                !showSourceMenu &&
-                !showSubtitleMenu &&
+                !nextEpState.showPrompt &&
+                !nextEpState.dismissed &&
+                !menuState.showSourceMenu &&
+                !menuState.showSubtitleMenu &&
                 uiState.error == null
             ) {
                 val endedNextTarget = uiState.nextEpisodeTarget
                 if (endedNextTarget != null && uiState.autoPlayNext) {
                     val selected = uiState.selectedStream
-                    pendingNextSeason = endedNextTarget.season
-                    pendingNextEpisode = endedNextTarget.episode
-                    pendingNextAddonId = selected?.addonId?.takeIf { it.isNotBlank() }
-                    pendingNextSourceName = selected?.source?.takeIf { it.isNotBlank() }
-                    pendingNextBingeGroup = selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() }
-                    nextEpisodePromptButton = 0
-                    showNextEpisodePrompt = true
+                    nextEpState.pendingSeason = endedNextTarget.season
+                    nextEpState.pendingEpisode = endedNextTarget.episode
+                    nextEpState.pendingAddonId = selected?.addonId?.takeIf { it.isNotBlank() }
+                    nextEpState.pendingSourceName = selected?.source?.takeIf { it.isNotBlank() }
+                    nextEpState.pendingBingeGroup = selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() }
+                    nextEpState.promptButton = 0
+                    nextEpState.showPrompt = true
                 }
             }
 
             val tickDelayMs = when {
-                !hasPlaybackStarted -> 150L
+                !transport.hasPlaybackStarted -> 150L
                 uiState.activeSkipInterval != null && !uiState.skipIntervalDismissed -> 200L
                 else -> 500L
             }
@@ -2045,7 +1931,7 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            controlsSeekJob?.cancel()
+            transport.controlsSeekJob?.cancel()
             playerReleasedAtomic.set(true)
             playerReleased = true
             viewModel.setPlaybackActive(false)
@@ -2074,8 +1960,8 @@ fun PlayerScreen(
             // Bluetooth receivers globally — not just this app — so we must undo
             // it when leaving the player, regardless of whether the user muted
             // intentionally or accidentally scrolled the volume down.
-            if (isMuted || currentVolume == 0) {
-                val restoreLevel = volumeBeforeMute.coerceAtLeast(1)
+            if (volumeState.isMuted || volumeState.currentVolume == 0) {
+                val restoreLevel = volumeState.volumeBeforeMute.coerceAtLeast(1)
                 runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restoreLevel, 0) }
             }
         }
@@ -2118,62 +2004,62 @@ fun PlayerScreen(
     // Close menus when an error occurs so the error overlay can receive input
     LaunchedEffect(uiState.error) {
         if (uiState.error != null) {
-            showSourceMenu = false
-            showSubtitleMenu = false
-            showAudioMenu = false
-            showSpeedMenu = false
+            menuState.showSourceMenu = false
+            menuState.showSubtitleMenu = false
+            menuState.showAudioMenu = false
+            menuState.showSpeedMenu = false
         }
     }
 
     // Request focus on the container when not showing controls
-    LaunchedEffect(showControls, showSubtitleMenu, showAudioMenu, showSpeedMenu, showSourceMenu, showNextEpisodePrompt, uiState.error) {
-        if (!showControls && !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null) {
+    LaunchedEffect(transport.showControls, menuState.showSubtitleMenu, menuState.showAudioMenu, menuState.showSpeedMenu, menuState.showSourceMenu, nextEpState.showPrompt, uiState.error) {
+        if (!transport.showControls && !menuState.showSubtitleMenu && !menuState.showAudioMenu && !menuState.showSpeedMenu && !menuState.showSourceMenu && !nextEpState.showPrompt && uiState.error == null) {
             delay(100)
             try {
-                containerFocusRequester.requestFocus()
+                focusRequesters.container.requestFocus()
             } catch (_: Exception) {}
         }
         if (uiState.error != null) {
             delay(100)
             try {
-                containerFocusRequester.requestFocus()
+                focusRequesters.container.requestFocus()
             } catch (_: Exception) {}
         }
     }
 
-    BackHandler(enabled = showSubtitleMenu) {
-        showSubtitleMenu = false
-        showControls = true
+    BackHandler(enabled = menuState.showSubtitleMenu) {
+        menuState.showSubtitleMenu = false
+        transport.showControls = true
         coroutineScope.launch {
             delay(120)
-            runCatching { subtitleButtonFocusRequester.requestFocus() }
+            runCatching { focusRequesters.subtitle.requestFocus() }
         }
     }
 
-    BackHandler(enabled = showSourceMenu) {
-        showSourceMenu = false
-        showControls = true
+    BackHandler(enabled = menuState.showSourceMenu) {
+        menuState.showSourceMenu = false
+        transport.showControls = true
         coroutineScope.launch {
             delay(120)
-            runCatching { sourceButtonFocusRequester.requestFocus() }
+            runCatching { focusRequesters.source.requestFocus() }
         }
     }
 
-    BackHandler(enabled = showAudioMenu) {
-        showAudioMenu = false
-        showControls = true
+    BackHandler(enabled = menuState.showAudioMenu) {
+        menuState.showAudioMenu = false
+        transport.showControls = true
         coroutineScope.launch {
             delay(120)
-            runCatching { audioButtonFocusRequester.requestFocus() }
+            runCatching { focusRequesters.audio.requestFocus() }
         }
     }
 
-    BackHandler(enabled = showSpeedMenu) {
-        showSpeedMenu = false
-        showControls = true
+    BackHandler(enabled = menuState.showSpeedMenu) {
+        menuState.showSpeedMenu = false
+        transport.showControls = true
         coroutineScope.launch {
             delay(120)
-            runCatching { speedButtonFocusRequester.requestFocus() }
+            runCatching { focusRequesters.speed.requestFocus() }
         }
     }
 
@@ -2200,10 +2086,10 @@ fun PlayerScreen(
     }
 
     BackHandler(
-        enabled = !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
+        enabled = !menuState.showSubtitleMenu && !menuState.showAudioMenu && !menuState.showSpeedMenu && !menuState.showSourceMenu && !nextEpState.showPrompt && uiState.error == null
     ) {
-        if (showControls) {
-            showControls = false
+        if (transport.showControls) {
+            transport.showControls = false
         } else {
             exitToBack()
         }
@@ -2228,13 +2114,13 @@ fun PlayerScreen(
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
-        aspectIndicatorTrigger++
+        volumeState.aspectIndicatorTrigger++
     }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .focusRequester(containerFocusRequester)
+            .focusRequester(focusRequesters.container)
             .focusable()
             .then(
                 if (isTouchDevice) {
@@ -2243,12 +2129,12 @@ fun PlayerScreen(
                     Modifier.pointerInput(isCasting) {
                         detectTapGestures(
                             onTap = {
-                                if (uiState.error == null && !showSubtitleMenu && !showSourceMenu) {
-                                    showControls = !showControls
+                                if (uiState.error == null && !menuState.showSubtitleMenu && !menuState.showSourceMenu) {
+                                    transport.showControls = !transport.showControls
                                 }
                             },
                             onDoubleTap = { offset ->
-                                if (uiState.error == null && !showSubtitleMenu && !showSourceMenu) {
+                                if (uiState.error == null && !menuState.showSubtitleMenu && !menuState.showSourceMenu) {
                                     val halfWidth = size.width / 2
                                     if (offset.x < halfWidth) {
                                         // Double-tap left side: rewind 10 seconds
@@ -2268,8 +2154,8 @@ fun PlayerScreen(
             .onPreviewKeyEvent { event ->
                 // Preview phase sees every key before the focused control button
                 // consumes it — restart the auto-hide countdown on each press.
-                if (event.type == KeyEventType.KeyDown && showControls) {
-                    controlsInteractionTick++
+                if (event.type == KeyEventType.KeyDown && transport.showControls) {
+                    transport.controlsInteractionTick++
                 }
                 false
             }
@@ -2284,17 +2170,17 @@ fun PlayerScreen(
                     when (event.key) {
                         Key.MediaPlayPause -> {
                             if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            showControls = true
+                            transport.showControls = true
                             return@onKeyEvent true
                         }
                         Key.MediaPlay -> {
                             exoPlayer.play()
-                            showControls = true
+                            transport.showControls = true
                             return@onKeyEvent true
                         }
                         Key.MediaPause -> {
                             exoPlayer.pause()
-                            showControls = true
+                            transport.showControls = true
                             return@onKeyEvent true
                         }
                         Key.MediaStop -> {
@@ -2304,12 +2190,12 @@ fun PlayerScreen(
                         }
                         Key.MediaRewind -> {
                             queueControlsSeek(-10_000L)
-                            showControls = true
+                            transport.showControls = true
                             return@onKeyEvent true
                         }
                         Key.MediaFastForward -> {
                             queueControlsSeek(10_000L)
-                            showControls = true
+                            transport.showControls = true
                             return@onKeyEvent true
                         }
                         Key.MediaNext -> {
@@ -2347,35 +2233,35 @@ fun PlayerScreen(
                         else -> Unit // fall through to normal handling
                     }
 
-                    if (showNextEpisodePrompt) {
+                    if (nextEpState.showPrompt) {
                         return@onKeyEvent when (event.key) {
                             Key.DirectionLeft -> {
-                                nextEpisodePromptButton = 0
+                                nextEpState.promptButton = 0
                                 true
                             }
                             Key.DirectionRight -> {
-                                nextEpisodePromptButton = 1
+                                nextEpState.promptButton = 1
                                 true
                             }
                             Key.Enter, Key.DirectionCenter -> {
-                                showNextEpisodePrompt = false
-                                if (nextEpisodePromptButton == 0) {
-                                    viewModel.recordNextEpisodeTransition(pendingNextSeason, pendingNextEpisode)
+                                nextEpState.showPrompt = false
+                                if (nextEpState.promptButton == 0) {
+                                    viewModel.recordNextEpisodeTransition(nextEpState.pendingSeason, nextEpState.pendingEpisode)
                                     onPlayNext(
-                                        pendingNextSeason,
-                                        pendingNextEpisode,
-                                        pendingNextAddonId,
-                                        pendingNextSourceName,
-                                        pendingNextBingeGroup
+                                        nextEpState.pendingSeason,
+                                        nextEpState.pendingEpisode,
+                                        nextEpState.pendingAddonId,
+                                        nextEpState.pendingSourceName,
+                                        nextEpState.pendingBingeGroup
                                     )
                                 } else {
-                                    nextEpisodePromptDismissed = true
+                                    nextEpState.dismissed = true
                                 }
                                 true
                             }
                             Key.Back, Key.Escape -> {
-                                showNextEpisodePrompt = false
-                                nextEpisodePromptDismissed = true
+                                nextEpState.showPrompt = false
+                                nextEpState.dismissed = true
                                 true
                             }
                             else -> true
@@ -2383,10 +2269,10 @@ fun PlayerScreen(
                     }
 
                     if ((event.key == Key.Back || event.key == Key.Escape) &&
-                        !showSubtitleMenu && !showAudioMenu && !showSpeedMenu && !showSourceMenu && !showNextEpisodePrompt && uiState.error == null
+                        !menuState.showSubtitleMenu && !menuState.showAudioMenu && !menuState.showSpeedMenu && !menuState.showSourceMenu && !nextEpState.showPrompt && uiState.error == null
                     ) {
-                        if (showControls) {
-                            showControls = false
+                        if (transport.showControls) {
+                            transport.showControls = false
                         } else {
                             onBack()
                         }
@@ -2422,7 +2308,7 @@ fun PlayerScreen(
                     }
 
                     // Handle standalone audio-track menu (opened from the Audio pill)
-                    if (showAudioMenu) {
+                    if (menuState.showAudioMenu) {
                         return@onKeyEvent when (event.key) {
                             Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
                                 if (event.key == Key.MediaPause) {
@@ -2432,38 +2318,38 @@ fun PlayerScreen(
                                 } else {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 }
-                                showControls = true
+                                transport.showControls = true
                                 true
                             }
                             Key.DirectionUp -> {
-                                if (audioMenuIndex > 0) audioMenuIndex--
+                                if (menuState.audioMenuIndex > 0) menuState.audioMenuIndex--
                                 true
                             }
                             Key.DirectionDown -> {
-                                if (audioMenuIndex < audioTracks.size - 1) audioMenuIndex++
+                                if (menuState.audioMenuIndex < audioTracks.size - 1) menuState.audioMenuIndex++
                                 true
                             }
                             Key.Enter, Key.DirectionCenter -> {
-                                audioTracks.getOrNull(audioMenuIndex)?.let { track ->
+                                audioTracks.getOrNull(menuState.audioMenuIndex)?.let { track ->
                                     userPickedAudioForStream = true
                                     applyAudioTrackSelection(exoPlayer, track, audioTracks)?.let {
                                         selectedAudioIndex = it
                                     }
                                 }
-                                showAudioMenu = false
-                                showControls = true
+                                menuState.showAudioMenu = false
+                                transport.showControls = true
                                 coroutineScope.launch {
                                     delay(150)
-                                    try { audioButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                                    try { focusRequesters.audio.requestFocus() } catch (_: Exception) {}
                                 }
                                 true
                             }
                             Key.Back, Key.Escape -> {
-                                showAudioMenu = false
-                                showControls = true
+                                menuState.showAudioMenu = false
+                                transport.showControls = true
                                 coroutineScope.launch {
                                     delay(120)
-                                    runCatching { audioButtonFocusRequester.requestFocus() }
+                                    runCatching { focusRequesters.audio.requestFocus() }
                                 }
                                 true
                             }
@@ -2472,7 +2358,7 @@ fun PlayerScreen(
                     }
 
                     // Handle playback speed menu
-                    if (showSpeedMenu) {
+                    if (menuState.showSpeedMenu) {
                         return@onKeyEvent when (event.key) {
                             Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
                                 if (event.key == Key.MediaPause) {
@@ -2482,35 +2368,35 @@ fun PlayerScreen(
                                 } else {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 }
-                                showControls = true
+                                transport.showControls = true
                                 true
                             }
                             Key.DirectionUp -> {
-                                if (speedMenuIndex > 0) speedMenuIndex--
+                                if (menuState.speedMenuIndex > 0) menuState.speedMenuIndex--
                                 true
                             }
                             Key.DirectionDown -> {
-                                if (speedMenuIndex < playbackSpeedOptions.lastIndex) speedMenuIndex++
+                                if (menuState.speedMenuIndex < playbackSpeedOptions.lastIndex) menuState.speedMenuIndex++
                                 true
                             }
                             Key.Enter, Key.DirectionCenter -> {
-                                playbackSpeedOptions.getOrNull(speedMenuIndex)?.let { speed ->
-                                    playbackSpeed = speed
+                                playbackSpeedOptions.getOrNull(menuState.speedMenuIndex)?.let { speed ->
+                                    menuState.playbackSpeed = speed
                                 }
-                                showSpeedMenu = false
-                                showControls = true
+                                menuState.showSpeedMenu = false
+                                transport.showControls = true
                                 coroutineScope.launch {
                                     delay(150)
-                                    runCatching { speedButtonFocusRequester.requestFocus() }
+                                    runCatching { focusRequesters.speed.requestFocus() }
                                 }
                                 true
                             }
                             Key.Back, Key.Escape -> {
-                                showSpeedMenu = false
-                                showControls = true
+                                menuState.showSpeedMenu = false
+                                transport.showControls = true
                                 coroutineScope.launch {
                                     delay(120)
-                                    runCatching { speedButtonFocusRequester.requestFocus() }
+                                    runCatching { focusRequesters.speed.requestFocus() }
                                 }
                                 true
                             }
@@ -2519,7 +2405,7 @@ fun PlayerScreen(
                     }
 
                     // Handle subtitle menu — two-panel layout: lang panel | track panel | settings tab
-                    if (showSubtitleMenu) {
+                    if (menuState.showSubtitleMenu) {
                         return@onKeyEvent when (event.key) {
                         Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
                             if (event.key == Key.MediaPause) {
@@ -2529,16 +2415,16 @@ fun PlayerScreen(
                             } else {
                                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                             }
-                            showControls = true
+                            transport.showControls = true
                             true
                         }
                         Key.Back, Key.Escape -> {
                                 // Back always closes the whole menu.
-                                showSubtitleMenu = false
-                                showControls = true
+                                menuState.showSubtitleMenu = false
+                                transport.showControls = true
                                 coroutineScope.launch {
                                     delay(150)
-                                    try { subtitleButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                                    try { focusRequesters.subtitle.requestFocus() } catch (_: Exception) {}
                                 }
                                 true
                             }
@@ -2546,30 +2432,30 @@ fun PlayerScreen(
                                 when {
                                     // Settings rows are stacked vertically: Up moves to the previous row;
                                     // from the first row (Delay) it focuses the Settings tab header (-1).
-                                    subtitleMenuTab == 1 -> {
-                                        subtitleSettingsRow = if (subtitleSettingsRow <= 0) -1 else subtitleSettingsRow - 1
+                                    subUiState.menuTab == 1 -> {
+                                        subUiState.settingsRow = if (subUiState.settingsRow <= 0) -1 else subUiState.settingsRow - 1
                                     }
-                                    subtitlePanelFocus == 0 -> { if (subtitleLangIndex > 0) subtitleLangIndex-- }
-                                    else -> { if (subtitleTrackIndex > 0) subtitleTrackIndex-- }
+                                    subUiState.panelFocus == 0 -> { if (subUiState.langIndex > 0) subUiState.langIndex-- }
+                                    else -> { if (subUiState.trackIndex > 0) subUiState.trackIndex-- }
                                 }
                                 true
                             }
                             Key.DirectionDown -> {
                                 when {
                                     // From the tab header (-1), Down drops back into the first settings row.
-                                    subtitleMenuTab == 1 -> {
-                                        subtitleSettingsRow = (subtitleSettingsRow + 1).coerceIn(0, 3)
+                                    subUiState.menuTab == 1 -> {
+                                        subUiState.settingsRow = (subUiState.settingsRow + 1).coerceIn(0, 3)
                                     }
-                                    subtitlePanelFocus == 0 -> {
-                                        if (subtitleLangIndex < subtitleGroups.size) subtitleLangIndex++
+                                    subUiState.panelFocus == 0 -> {
+                                        if (subUiState.langIndex < subtitleGroups.size) subUiState.langIndex++
                                     }
                                     else -> {
-                                        val group = subtitleGroups.getOrNull(subtitleLangIndex - 1)
+                                        val group = subtitleGroups.getOrNull(subUiState.langIndex - 1)
                                         val aiGroup = latestUiState.isAiAvailable &&
                                             latestUiState.aiTargetLanguageName.isNotBlank() &&
                                             group?.first?.equals(latestUiState.aiTargetLanguageName, ignoreCase = true) == true
                                         val trackCount = (group?.second?.size ?: 0) + if (aiGroup) 1 else 0
-                                        if (subtitleTrackIndex < trackCount - 1) subtitleTrackIndex++
+                                        if (subUiState.trackIndex < trackCount - 1) subUiState.trackIndex++
                                     }
                                 }
                                 true
@@ -2577,22 +2463,22 @@ fun PlayerScreen(
                             Key.DirectionLeft -> {
                                 when {
                                     // On the settings tab header (-1), Left switches to the Subtitles tab.
-                                    subtitleMenuTab == 1 && subtitleSettingsRow == -1 -> {
-                                        subtitleMenuTab = 0
+                                    subUiState.menuTab == 1 && subUiState.settingsRow == -1 -> {
+                                        subUiState.menuTab = 0
                                     }
                                     // In the settings rows, Left decreases the focused value.
-                                    subtitleMenuTab == 1 -> {
-                                        when (subtitleSettingsRow) {
+                                    subUiState.menuTab == 1 -> {
+                                        when (subUiState.settingsRow) {
                                             1 -> {
                                                 autoSyncController.clearAndCancel()
-                                                subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
+                                                subUiState.syncOffsetMs = (subUiState.syncOffsetMs - 100L).coerceAtLeast(-10000L)
                                             }
-                                            2 -> subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50)
-                                            3 -> subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0)
+                                            2 -> subUiState.sizePct = (subUiState.sizePct - 10).coerceAtLeast(50)
+                                            3 -> subUiState.verticalPct = (subUiState.verticalPct - 1).coerceAtLeast(0)
                                         }
                                     }
-                                    subtitlePanelFocus == 1 -> {
-                                        subtitlePanelFocus = 0
+                                    subUiState.panelFocus == 1 -> {
+                                        subUiState.panelFocus = 0
                                     }
                                 }
                                 true
@@ -2600,69 +2486,69 @@ fun PlayerScreen(
                             Key.DirectionRight -> {
                                 when {
                                     // On the settings tab header (-1), Right does nothing (rightmost tab).
-                                    subtitleMenuTab == 1 && subtitleSettingsRow == -1 -> { /* no-op */ }
-                                    subtitleMenuTab == 1 -> {
-                                        when (subtitleSettingsRow) {
+                                    subUiState.menuTab == 1 && subUiState.settingsRow == -1 -> { /* no-op */ }
+                                    subUiState.menuTab == 1 -> {
+                                        when (subUiState.settingsRow) {
                                             1 -> {
                                                 autoSyncController.clearAndCancel()
-                                                subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
+                                                subUiState.syncOffsetMs = (subUiState.syncOffsetMs + 100L).coerceAtMost(10000L)
                                             }
-                                            2 -> subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300)
-                                            3 -> subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50)
+                                            2 -> subUiState.sizePct = (subUiState.sizePct + 10).coerceAtMost(300)
+                                            3 -> subUiState.verticalPct = (subUiState.verticalPct + 1).coerceAtMost(50)
                                         }
                                     }
-                                    subtitleMenuTab == 0 && subtitlePanelFocus == 1 -> {
-                                        subtitleMenuTab = 1
-                                        subtitleSettingsRow = 0
+                                    subUiState.menuTab == 0 && subUiState.panelFocus == 1 -> {
+                                        subUiState.menuTab = 1
+                                        subUiState.settingsRow = 0
                                     }
-                                    subtitleMenuTab == 0 && subtitleLangIndex > 0 -> {
-                                        subtitlePanelFocus = 1
-                                        subtitleTrackIndex = 0
+                                    subUiState.menuTab == 0 && subUiState.langIndex > 0 -> {
+                                        subUiState.panelFocus = 1
+                                        subUiState.trackIndex = 0
                                     }
-                                    subtitleMenuTab == 0 && subtitleLangIndex == 0 -> {
-                                        subtitleMenuTab = 1
-                                        subtitleSettingsRow = 0
+                                    subUiState.menuTab == 0 && subUiState.langIndex == 0 -> {
+                                        subUiState.menuTab = 1
+                                        subUiState.settingsRow = 0
                                     }
                                 }
                                 true
                             }
                             Key.Enter, Key.DirectionCenter -> {
-                                if (subtitleMenuTab == 1) {
+                                if (subUiState.menuTab == 1) {
                                     // From the tab header, Enter drops into the first settings row;
                                     // on row 0 (Auto Sync), Enter starts/stops hybrid auto sync.
-                                    if (subtitleSettingsRow == -1) subtitleSettingsRow = 0
-                                    else if (subtitleSettingsRow == 0) triggerAutoSync()
-                                } else if (subtitlePanelFocus == 0) {
-                                    if (subtitleLangIndex == 0) {
+                                    if (subUiState.settingsRow == -1) subUiState.settingsRow = 0
+                                    else if (subUiState.settingsRow == 0) triggerAutoSync()
+                                } else if (subUiState.panelFocus == 0) {
+                                    if (subUiState.langIndex == 0) {
                                         viewModel.disableSubtitles()
-                                        showSubtitleMenu = false
-                                        showControls = true
+                                        menuState.showSubtitleMenu = false
+                                        transport.showControls = true
                                         coroutineScope.launch {
                                             delay(150)
-                                            try { subtitleButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                                            try { focusRequesters.subtitle.requestFocus() } catch (_: Exception) {}
                                         }
                                     } else {
                                         // Enter track panel for the selected language
-                                        subtitlePanelFocus = 1
-                                        subtitleTrackIndex = 0
+                                        subUiState.panelFocus = 1
+                                        subUiState.trackIndex = 0
                                     }
                                 } else {
-                                    val group = subtitleGroups.getOrNull(subtitleLangIndex - 1)
+                                    val group = subtitleGroups.getOrNull(subUiState.langIndex - 1)
                                     val aiGroup = latestUiState.isAiAvailable &&
                                         latestUiState.aiTargetLanguageName.isNotBlank() &&
                                         group?.first?.equals(latestUiState.aiTargetLanguageName, ignoreCase = true) == true
-                                    val realIdx = if (aiGroup) subtitleTrackIndex - 1 else subtitleTrackIndex
-                                    if (aiGroup && subtitleTrackIndex == 0) {
+                                    val realIdx = if (aiGroup) subUiState.trackIndex - 1 else subUiState.trackIndex
+                                    if (aiGroup && subUiState.trackIndex == 0) {
                                         if (!latestUiState.isAiTranslating) viewModel.activateAiSubtitle()
                                     } else {
                                         group?.second?.getOrNull(realIdx)?.second
                                             ?.let { viewModel.selectSubtitle(it) }
                                     }
-                                    showSubtitleMenu = false
-                                    showControls = true
+                                    menuState.showSubtitleMenu = false
+                                    transport.showControls = true
                                     coroutineScope.launch {
                                         delay(150)
-                                        try { subtitleButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                                        try { focusRequesters.subtitle.requestFocus() } catch (_: Exception) {}
                                     }
                                 }
                                 true
@@ -2677,46 +2563,46 @@ fun PlayerScreen(
                             true
                         }
                         Key.DirectionLeft -> {
-                            if (!showControls) {
+                            if (!transport.showControls) {
                                 // Accumulate skip amount - track from start position
                                 val now = System.currentTimeMillis()
-                                if (now - lastSkipTime < 1200 && showSkipOverlay) {
+                                if (now - transport.lastSkipTime < 1200 && transport.showSkipOverlay) {
                                     // Continue accumulating from current skip session
-                                    skipAmount = (skipAmount - 10).coerceIn(-10000, 10000)
+                                    transport.skipAmount = (transport.skipAmount - 10).coerceIn(-10000, 10000)
                                 } else {
                                     // Start new skip session
-                                    skipStartPosition = exoPlayer.currentPosition
-                                    skipAmount = -10
+                                    transport.skipStartPosition = exoPlayer.currentPosition
+                                    transport.skipAmount = -10
                                 }
-                                lastSkipTime = now
-                                val unclamped = (skipStartPosition + (skipAmount * 1000L)).coerceAtLeast(0L)
-                                val targetPosition = if (duration > 0L) unclamped.coerceAtMost(duration) else unclamped
-                                skipPreviewPosition = targetPosition
+                                transport.lastSkipTime = now
+                                val unclamped = (transport.skipStartPosition + (transport.skipAmount * 1000L)).coerceAtLeast(0L)
+                                val targetPosition = if (transport.duration > 0L) unclamped.coerceAtMost(transport.duration) else unclamped
+                                transport.skipPreviewPosition = targetPosition
                                 exoPlayer.seekTo(targetPosition)
-                                showSkipOverlay = true
+                                transport.showSkipOverlay = true
                                 true
                             } else {
                                 false
                             }
                         }
                         Key.DirectionRight -> {
-                            if (!showControls) {
+                            if (!transport.showControls) {
                                 // Accumulate skip amount - track from start position
                                 val now = System.currentTimeMillis()
-                                if (now - lastSkipTime < 1200 && showSkipOverlay) {
+                                if (now - transport.lastSkipTime < 1200 && transport.showSkipOverlay) {
                                     // Continue accumulating from current skip session
-                                    skipAmount = (skipAmount + 10).coerceIn(-10000, 10000)
+                                    transport.skipAmount = (transport.skipAmount + 10).coerceIn(-10000, 10000)
                                 } else {
                                     // Start new skip session
-                                    skipStartPosition = exoPlayer.currentPosition
-                                    skipAmount = 10
+                                    transport.skipStartPosition = exoPlayer.currentPosition
+                                    transport.skipAmount = 10
                                 }
-                                lastSkipTime = now
-                                val unclamped = (skipStartPosition + (skipAmount * 1000L)).coerceAtLeast(0L)
-                                val targetPosition = if (duration > 0L) unclamped.coerceAtMost(duration) else unclamped
-                                skipPreviewPosition = targetPosition
+                                transport.lastSkipTime = now
+                                val unclamped = (transport.skipStartPosition + (transport.skipAmount * 1000L)).coerceAtLeast(0L)
+                                val targetPosition = if (transport.duration > 0L) unclamped.coerceAtMost(transport.duration) else unclamped
+                                transport.skipPreviewPosition = targetPosition
                                 exoPlayer.seekTo(targetPosition)
-                                showSkipOverlay = true
+                                transport.showSkipOverlay = true
                                 true
                             } else {
                                 false
@@ -2733,15 +2619,15 @@ fun PlayerScreen(
                         Key.DirectionUp, Key.DirectionDown -> {
                             val skipVisible = uiState.activeSkipInterval != null && !uiState.skipIntervalDismissed
                             // When hidden, prefer focusing the skip button (if present) instead of showing controls.
-                            if (!showControls) {
+                            if (!transport.showControls) {
                                 if (skipVisible && event.key == Key.DirectionUp) {
                                     coroutineScope.launch {
                                         delay(40)
-                                        runCatching { skipIntroFocusRequester.requestFocus() }
+                                        runCatching { focusRequesters.skipIntro.requestFocus() }
                                     }
                                 } else {
-                                    focusPillRowOnShow = event.key == Key.DirectionDown
-                                    showControls = true
+                                    transport.focusPillRowOnShow = event.key == Key.DirectionDown
+                                    transport.showControls = true
                                 }
                                 true
                             } else {
@@ -2754,18 +2640,18 @@ fun PlayerScreen(
                             // Controls overlay buttons have their own onKeyEvent handlers
                             // that will intercept Enter before this point if they have focus.
                             if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            if (!showControls) showControls = true
+                            if (!transport.showControls) transport.showControls = true
                             true
                         }
                         Key.Spacebar -> {
                             if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            showControls = true
+                            transport.showControls = true
                             true
                         }
                         // Any other key shows controls
                         else -> {
-                            if (!showControls) {
-                                showControls = true
+                            if (!transport.showControls) {
+                                transport.showControls = true
                                 true
                             } else {
                                 false
@@ -2850,8 +2736,8 @@ fun PlayerScreen(
                             "Small" -> 18f; "Large" -> 30f; "Extra Large" -> 36f; else -> 24f
                         }
                         val pipSubScale = if (isInPipMode) 0.4f else 1f
-                        setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSizeSp * (subtitleSizePct / 100f) * pipSubScale)
-                        setBottomPaddingFraction((subtitleVerticalPct / 100f).coerceIn(0f, 0.5f))
+                        setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSizeSp * (subUiState.sizePct / 100f) * pipSubScale)
+                        setBottomPaddingFraction((subUiState.verticalPct / 100f).coerceIn(0f, 0.5f))
                         setApplyEmbeddedStyles(subtitleStylizedPref)
                         setApplyEmbeddedFontSizes(subtitleStylizedPref)
                     }
@@ -2860,615 +2746,214 @@ fun PlayerScreen(
             )
         }
 
-        // Loading screen overlay - keep visible until player is fully started.
-        if (uiState.isLoading || uiState.selectedStreamUrl == null || !hasPlaybackStarted) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                if (uiState.backdropUrl != null) {
-                    AsyncImage(
-                        model = uiState.backdropUrl,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.7f))
-                    )
-                }
-
-                PulsingLogo(
-                    logoUrl = uiState.logoUrl,
-                    title = uiState.title,
-                    progress = if (uiState.showLoadingStats) uiState.streamProgress else null,
-                    phaseLabel = if (uiState.showLoadingStats) uiState.streamLoadPhase else null
+        PlayerLoadingAndStatusOverlays(
+            uiState = uiState,
+            mediaType = mediaType,
+            hasPlaybackStarted = transport.hasPlaybackStarted,
+            isBuffering = transport.isBuffering,
+            showControls = transport.showControls,
+            isTouchDevice = isTouchDevice,
+            isTranslatingLive = viewModel.isTranslatingLive.collectAsStateWithLifecycle().value,
+            skipIntroFocusRequester = focusRequesters.skipIntro,
+            onSkipIntro = { endMs ->
+                exoPlayer.seekTo((endMs + 500L).coerceAtLeast(0L))
+                viewModel.dismissSkipInterval()
+            },
+            onNextEpisode = {
+                val target = uiState.nextEpisodeTarget ?: return@PlayerLoadingAndStatusOverlays
+                val selected = uiState.selectedStream
+                viewModel.recordNextEpisodeTransition(target.season, target.episode)
+                onPlayNext(
+                    target.season,
+                    target.episode,
+                    selected?.addonId?.takeIf { it.isNotBlank() },
+                    selected?.source?.takeIf { it.isNotBlank() },
+                    selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() }
                 )
-            }
-        }
-
-        // Buffering indicator - only show after playback has started (mid-stream buffering)
-        // Initial buffering is handled by the main loading screen above
-        if (isBuffering && hasPlaybackStarted && uiState.selectedStreamUrl != null) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                PulsingLogo(logoUrl = uiState.logoUrl, title = uiState.title)
-            }
-        }
-
-        // Skip intro/recap overlay — only after playback has started to avoid showing
-        // on the loading screen (background art + pulsing logo).
-        if (hasPlaybackStarted) {
-            val activeSkip = uiState.activeSkipInterval
-            SkipIntroButton(
-                interval = activeSkip,
-                dismissed = uiState.skipIntervalDismissed,
-                controlsVisible = showControls,
-                onSkip = {
-                    val end = activeSkip?.endMs ?: return@SkipIntroButton
-                    exoPlayer.seekTo((end + 500L).coerceAtLeast(0L))
-                    viewModel.dismissSkipInterval()
-                },
-                showNextEpisode = mediaType == MediaType.TV && activeSkip?.isOutro() == true &&
-                    uiState.nextEpisodeTarget != null,
-                onNextEpisode = {
-                    val target = uiState.nextEpisodeTarget ?: return@SkipIntroButton
-                    val selected = uiState.selectedStream
-                    viewModel.recordNextEpisodeTransition(target.season, target.episode)
-                    onPlayNext(target.season, target.episode, selected?.addonId?.takeIf { it.isNotBlank() }, selected?.source?.takeIf { it.isNotBlank() }, selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() })
-                },
-                focusRequester = skipIntroFocusRequester,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .zIndex(5f) // Ensure it's above the controls overlay scrim.
-                    .padding(end = if (isTouchDevice) 24.dp else 48.dp, bottom = if (showControls) 150.dp else 32.dp)
-            )
-        }
-
-        // AI Translating badge — shown in top-right while subtitle translation is in progress
-        val isTranslatingLive by viewModel.isTranslatingLive.collectAsStateWithLifecycle()
-        AnimatedVisibility(
-            visible = hasPlaybackStarted && uiState.isAiTranslating && isTranslatingLive,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 12.dp, end = 16.dp)
-                .zIndex(6f)
-        ) {
-            androidx.compose.foundation.layout.Row(
-                modifier = Modifier
-                    .background(
-                        color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.65f),
-                        shape = RoundedCornerShape(20.dp)
-                    )
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = androidx.compose.ui.graphics.Color(0xFF7EC8A0),
-                    modifier = Modifier.size(12.dp)
-                )
-                Text(
-                    text = "AI Translating",
-                    style = com.arflix.tv.ui.theme.ArflixTypography.caption,
-                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f)
-                )
-            }
-        }
-
-        // AI translation API error toast
-        uiState.aiErrorToast?.let { msg ->
-            Toast(
-                message = msg,
-                type = ToastType.ERROR,
-                isVisible = true,
-                durationMs = 5000,
-                onDismiss = { viewModel.dismissAiErrorToast() }
-            )
-        }
+            },
+            onDismissAiError = { viewModel.dismissAiErrorToast() }
+        )
 
         // Netflix-style Controls Overlay — also available while buffering so the user
         // can open Sources (or other bottom bar controls) without waiting for first frame.
-        AnimatedVisibility(
-            visible = controlsAvailable && showControls && !showSubtitleMenu && !showSourceMenu && !isInPipMode && uiState.error == null,
-            enter = fadeIn(androidx.compose.animation.core.tween(150)),
-            exit = fadeOut(androidx.compose.animation.core.tween(200))
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                // Top info
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .fillMaxWidth()
-                        .padding(
-                            start = if (isTouchDevice) 20.dp else 28.dp,
-                            top = if (isTouchDevice) 18.dp else 30.dp,
-                            end = if (isTouchDevice) 24.dp else 48.dp
-                        )
-                        .zIndex(4f),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top
-                ) {
-                    val isPaused = hasPlaybackStarted && !isPlaying && !isBuffering
-
-                    PlayerMetadataChrome(
-                        uiState = uiState,
-                        mediaType = mediaType,
-                        seasonNumber = seasonNumber,
-                        episodeNumber = episodeNumber,
-                        isPaused = isPaused,
-                        accentColor = playerAccent,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-
-                    // Right side - Cast button (mobile) + Ends At + Clock
-                    Column(horizontalAlignment = Alignment.End) {
-                        val currentTime = remember { mutableStateOf("") }
-                        val endsAtTime = remember { mutableStateOf("") }
-                        LaunchedEffect(duration, currentPosition, clockFormat) {
-                            while (true) {
-                                val now = System.currentTimeMillis()
-                                currentTime.value = formatPlayerClockTime(now, clockFormat)
-                                if (duration > 0 && currentPosition >= 0) {
-                                    val remainingMs = (duration - currentPosition).coerceAtLeast(0L)
-                                    endsAtTime.value = formatPlayerClockTime(now + remainingMs, clockFormat)
-                                } else { endsAtTime.value = "" }
-                                kotlinx.coroutines.delay(1000)
-                            }
-                        }
-
-                        // Cast button — mobile/tablet only; hidden when stream requires custom headers or is offline
-                        if (isTouchDevice && castAvailable && !castBlocked) {
-                            val castDeviceName = (castState as? CastManager.CastState.Casting)?.deviceName
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(bottom = if (endsAtTime.value.isNotBlank() || !isTouchDevice) 4.dp else 0.dp)
-                            ) {
-                                if (castDeviceName != null) {
-                                    androidx.tv.material3.Text(
-                                        text = castDeviceName,
-                                        style = ArflixTypography.caption.copy(fontSize = 11.sp),
-                                        color = Color.White.copy(alpha = 0.85f),
-                                        maxLines = 1
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isCasting) Color.White.copy(alpha = 0.2f)
-                                            else Color.Transparent
-                                        )
-                                        .clickable {
-                                            if (isCasting) {
-                                                castManager.disconnect()
-                                            } else {
-                                                val dialog = MediaRouteChooserDialog(context)
-                                                dialog.routeSelector = castManager.getRouteSelector()
-                                                dialog.show()
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (isCasting) Icons.Default.CastConnected else Icons.Default.Cast,
-                                        contentDescription = if (isCasting) "Stop casting" else "Cast to TV",
-                                        tint = if (isCasting) playerAccent else Color.White.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (!isTouchDevice) {
-                            Text(
-                                currentTime.value,
-                                style = ArflixTypography.sectionTitle.copy(
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Medium
-                                ),
-                                color = TextPrimary.copy(alpha = 0.92f),
-                                maxLines = 1
-                            )
-                        }
-                        if (endsAtTime.value.isNotBlank()) {
-                            Text(
-                                "${stringResource(R.string.ends_at)} ${endsAtTime.value}",
-                                style = ArflixTypography.caption.copy(fontSize = 12.sp),
-                                color = TextPrimary.copy(alpha = 0.72f),
-                                maxLines = 1,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-                    }
+        PlayerControlsOverlay(
+            visible = controlsAvailable && transport.showControls && !menuState.showSubtitleMenu && !menuState.showSourceMenu && !isInPipMode && uiState.error == null,
+            uiState = uiState,
+            mediaType = mediaType,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            hasPlaybackStarted = transport.hasPlaybackStarted,
+            isPlaying = transport.isPlaying,
+            isBuffering = transport.isBuffering,
+            isTouchDevice = isTouchDevice,
+            isCasting = isCasting,
+            castAvailable = castAvailable,
+            castBlocked = castBlocked,
+            castDeviceName = (castState as? CastManager.CastState.Casting)?.deviceName,
+            playerAccent = playerAccent,
+            clockFormat = clockFormat,
+            duration = transport.duration,
+            currentPosition = transport.currentPosition,
+            progress = transport.progress,
+            isControlScrubbing = transport.isControlScrubbing,
+            scrubPreviewPosition = transport.scrubPreviewPosition,
+            aspectModeLabel = aspectModeLabel,
+            playbackSpeed = menuState.playbackSpeed,
+            hasAudioButton = audioTracks.size > 1,
+            rewindButtonFocusRequester = focusRequesters.rewind,
+            playButtonFocusRequester = focusRequesters.play,
+            forwardButtonFocusRequester = focusRequesters.forward,
+            trackbarFocusRequester = focusRequesters.trackbar,
+            subtitleButtonFocusRequester = focusRequesters.subtitle,
+            audioButtonFocusRequester = focusRequesters.audio,
+            sourceButtonFocusRequester = focusRequesters.source,
+            aspectButtonFocusRequester = focusRequesters.aspect,
+            speedButtonFocusRequester = focusRequesters.speed,
+            nextEpisodeButtonFocusRequester = focusRequesters.nextEpisode,
+            pipButtonFocusRequester = focusRequesters.pip,
+            skipIntroFocusRequester = focusRequesters.skipIntro,
+            onFocusButtonChanged = { menuState.focusedButton = it },
+            onQueueSeek = { queueControlsSeek(it) },
+            onCommitSeekNow = { commitControlsSeekNow() },
+            onScrubStart = { pos ->
+                transport.scrubPreviewPosition = pos
+                transport.isControlScrubbing = true
+            },
+            onScrubDelta = { delta ->
+                if (transport.duration > 0L) {
+                    transport.scrubPreviewPosition = (transport.scrubPreviewPosition + delta).coerceIn(0L, transport.duration)
+                    transport.isControlScrubbing = true
                 }
-
-                // Center transport controls — rewind / play-pause / forward.
-                // Hidden while buffering so they don't overlap the pulsing logo.
-                if (!isBuffering) {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isTouchDevice) 76.dp else 92.dp)
-                    ) {
-                        val seekBtn = if (isTouchDevice) 52.dp else 56.dp
-                        val seekIcon = if (isTouchDevice) 38.dp else 42.dp
-                        val playBtn = if (isTouchDevice) 68.dp else 76.dp
-                        val playIcon = if (isTouchDevice) 54.dp else 60.dp
-
-                        PlayerIconButton(icon = Icons.Default.Replay10, contentDescription = "Rewind 10s",
-                            focusRequester = rewindButtonFocusRequester, size = seekBtn, iconSize = seekIcon,
-                            tintUnfocused = Color.White,
-                            onFocusChanged = {},
-                            onClick = { queueControlsSeek(-10_000L) },
-                            onRightKey = { playButtonFocusRequester.requestFocus() },
-                            onDownKey = { trackbarFocusRequester.requestFocus() })
-
-                        PlayerIconButton(icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            focusRequester = playButtonFocusRequester, size = playBtn, iconSize = playIcon,
-                            tintUnfocused = Color.White,
-                            onFocusChanged = { if (it) focusedButton = 0 },
-                            onClick = {
-                                if (isCasting) {
-                                    if (castManager.isRemotePlaying()) castManager.pause()
-                                    else castManager.play()
-                                } else {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                }
-                            },
-                            onLeftKey = { rewindButtonFocusRequester.requestFocus() },
-                            onRightKey = { forwardButtonFocusRequester.requestFocus() },
-                            onDownKey = { trackbarFocusRequester.requestFocus() },
-                            onUpKey = { val sv = uiState.activeSkipInterval != null && !uiState.skipIntervalDismissed; if (sv) skipIntroFocusRequester.requestFocus() })
-
-                        PlayerIconButton(icon = Icons.Default.Forward10, contentDescription = "Forward 10s",
-                            focusRequester = forwardButtonFocusRequester, size = seekBtn, iconSize = seekIcon,
-                            tintUnfocused = Color.White,
-                            onFocusChanged = {},
-                            onClick = { queueControlsSeek(10_000L) },
-                            onLeftKey = { playButtonFocusRequester.requestFocus() },
-                            onDownKey = { trackbarFocusRequester.requestFocus() })
-                    }
+            },
+            onScrubEnd = {
+                if (transport.isControlScrubbing) {
+                    if (isCasting) castManager.seekTo(transport.scrubPreviewPosition)
+                    else if (!playerReleased) exoPlayer.seekTo(transport.scrubPreviewPosition)
+                    transport.isControlScrubbing = false
                 }
-
-                // Bottom controls - positioned at very bottom.
-                // Gradient made stronger on touch devices so the icon row stays readable
-                // against bright content. Issue #97.
-                val config = LocalConfiguration.current
-                val isPortraitMode = config.screenHeightDp > config.screenWidthDp
-                val hideLabelsInPortrait = isTouchDevice && isPortraitMode
-                
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = if (isTouchDevice) arrayOf(
-                                    0.0f to Color.Transparent,
-                                    0.2f to Color.Black.copy(alpha = 0.5f),
-                                    1.0f to Color.Black.copy(alpha = 0.85f)
-                                ) else arrayOf(
-                                    0.0f to Color.Transparent,
-                                    0.3f to Color.Black.copy(alpha = 0.2f),
-                                    1.0f to Color.Black.copy(alpha = 0.7f)
-                                )
-                            )
-                        )
-                        .padding(horizontal = if (isTouchDevice) 24.dp else 48.dp)
-                        .padding(top = if (isTouchDevice) 16.dp else 24.dp, bottom = if (isTouchDevice) 32.dp else 24.dp)
+            },
+            onScrubTap = { pos ->
+                if (isCasting) castManager.seekTo(pos)
+                else if (!playerReleased) exoPlayer.seekTo(pos)
+            },
+            onTogglePlayPause = {
+                if (isCasting) {
+                    if (castManager.isRemotePlaying()) castManager.pause() else castManager.play()
+                } else {
+                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                }
+            },
+            onToggleCast = {
+                if (isCasting) {
+                    castManager.disconnect()
+                } else {
+                    val dialog = MediaRouteChooserDialog(context)
+                    dialog.routeSelector = castManager.getRouteSelector()
+                    dialog.show()
+                }
+            },
+            onOpenSubtitles = {
+                subUiState.menuTab = 0
+                subUiState.panelFocus = 0
+                val selected = latestUiState.selectedSubtitle
+                if (selected == null) {
+                    subUiState.langIndex = 0
+                    subUiState.trackIndex = 0
+                } else if (latestUiState.isAiAvailable && latestUiState.aiTargetLanguageName.isNotBlank() &&
+                    (latestUiState.isAiTranslating || latestUiState.selectedSubtitle?.let { sub ->
+                        subtitleGroups.none { (_, items) -> items.any { (_, s) -> s.id == sub.id } }
+                    } == true)
                 ) {
-                    // Current/total time pills above the bar ends (Nuvio-style)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatTime(if (isControlScrubbing) scrubPreviewPosition else currentPosition),
-                            style = ArflixTypography.label.copy(fontSize = if (isTouchDevice) 12.sp else 13.sp),
-                            color = Color.White.copy(alpha = 0.9f),
-                            maxLines = 1,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
-                        Text(
-                            text = formatTime(duration),
-                            style = ArflixTypography.label.copy(fontSize = if (isTouchDevice) 12.sp else 13.sp),
-                            color = Color.White.copy(alpha = 0.7f),
-                            maxLines = 1,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(if (isTouchDevice) 2.dp else 4.dp))
-
-                    // Full-width trackbar
-                    var trackbarFocused by remember { mutableStateOf(false) }
-                    var trackbarWidthPx by remember { mutableIntStateOf(0) }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (isTouchDevice) 28.dp else 20.dp)
-                            .onSizeChanged { trackbarWidthPx = it.width }
-                            .focusRequester(trackbarFocusRequester)
-                            .onFocusChanged { state ->
-                                trackbarFocused = state.isFocused
-                                if (!state.isFocused && isControlScrubbing) commitControlsSeekNow()
-                            }
-                            .focusable()
-                            .pointerInput(duration, isCasting) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { offset -> if (duration > 0L && trackbarWidthPx > 0) { scrubPreviewPosition = ((offset.x / trackbarWidthPx).coerceIn(0f, 1f) * duration).toLong(); isControlScrubbing = true } },
-                                    onDragEnd = { if (isControlScrubbing) { if (isCasting) castManager.seekTo(scrubPreviewPosition) else if (!playerReleased) exoPlayer.seekTo(scrubPreviewPosition); isControlScrubbing = false } },
-                                    onDragCancel = { if (isControlScrubbing) { if (isCasting) castManager.seekTo(scrubPreviewPosition) else if (!playerReleased) exoPlayer.seekTo(scrubPreviewPosition); isControlScrubbing = false } },
-                                    onHorizontalDrag = { _, dragAmount -> if (duration > 0L && trackbarWidthPx > 0) { val delta = (dragAmount / trackbarWidthPx * duration).toLong(); scrubPreviewPosition = (scrubPreviewPosition + delta).coerceIn(0L, duration); isControlScrubbing = true } }
-                                )
-                            }
-                            .pointerInput(duration, isCasting) {
-                                detectTapGestures { offset -> if (duration > 0L && trackbarWidthPx > 0) { val pos = ((offset.x / trackbarWidthPx).coerceIn(0f, 1f) * duration).toLong(); if (isCasting) castManager.seekTo(pos) else if (!playerReleased) exoPlayer.seekTo(pos) } }
-                            }
-                            .onKeyEvent { event ->
-                                if (event.type == KeyEventType.KeyDown && trackbarFocused) {
-                                    when (event.key) {
-                                        Key.DirectionLeft -> { queueControlsSeek(-10_000L); true }
-                                        Key.DirectionRight -> { queueControlsSeek(10_000L); true }
-                                        Key.Enter, Key.DirectionCenter -> { commitControlsSeekNow(); true }
-                                        Key.DirectionUp -> {
-                                            if (!isBuffering) {
-                                                runCatching { playButtonFocusRequester.requestFocus() }
-                                            }
-                                            true
-                                        }
-                                        Key.DirectionDown -> {
-                                            runCatching { subtitleButtonFocusRequester.requestFocus() }
-                                            true
-                                        }
-                                        else -> false
-                                    }
-                                } else false
-                            }
-                            .background(Color.Transparent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        // Visible thin bar centered in the larger touch target
-                        val barHeight = if (trackbarFocused) 8.dp else if (isTouchDevice) 6.dp else 4.dp
-                        Box(modifier = Modifier.fillMaxWidth().height(barHeight).background(Color.White.copy(alpha = if (trackbarFocused) 0.25f else 0.15f), RoundedCornerShape(3.dp)))
-                        val frac = if (duration > 0) ((if (isControlScrubbing) scrubPreviewPosition else currentPosition).toFloat() / duration.toFloat()).coerceIn(0f, 1f) else progress
-                        Box(modifier = Modifier.fillMaxWidth().height(barHeight).align(Alignment.Center), contentAlignment = Alignment.CenterStart) {
-                        Box(modifier = Modifier.fillMaxWidth(frac).fillMaxHeight().background(
-                            if (trackbarFocused) playerAccent else playerAccent.copy(alpha = 0.8f), RoundedCornerShape(3.dp)
-                        ))
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(if (isTouchDevice) 10.dp else 12.dp))
-
-                    // Pill-shaped options bar (Nuvio-style), centered below the trackbar:
-                    // Subs · Audio? · Sources · Fit (+ Next Episode on shows, PiP on touch).
-                    // The Audio pill only appears when the stream has more than one audio track.
-                    val hasPipButton = isTouchDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    val hasNextEpisode = mediaType == MediaType.TV && uiState.nextEpisodeTarget != null
-                    val hasAudioButton = audioTracks.size > 1
-                    // Pill immediately to the right of Subs (Audio when present, else Sources).
-                    val firstPillAfterSubs = if (hasAudioButton) audioButtonFocusRequester else sourceButtonFocusRequester
-                    // Pill immediately to the left of Sources (Audio when present, else Subs).
-                    val pillBeforeSources = if (hasAudioButton) audioButtonFocusRequester else subtitleButtonFocusRequester
-                    val lastPillFocusRequester = when {
-                        hasPipButton -> pipButtonFocusRequester
-                        hasNextEpisode -> nextEpisodeButtonFocusRequester
-                        else -> speedButtonFocusRequester
-                    }
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(28.dp))
-                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(28.dp))
-                            .padding(horizontal = if (isTouchDevice) 8.dp else 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isTouchDevice) 2.dp else 4.dp)
-                    ) {
-                        // Subtitles / audio menu
-                        PlayerPillButton(icon = Icons.Default.ClosedCaption, label = "Subs",
-                            compact = isTouchDevice,
-                            hideLabel = hideLabelsInPortrait,
-                            focusRequester = subtitleButtonFocusRequester,
-                            onFocusChanged = { if (it) focusedButton = 1 },
-                            onClick = {
-                                subtitleMenuTab = 0
-                                subtitlePanelFocus = 0
-                                val selected = latestUiState.selectedSubtitle
-                                if (selected == null) {
-                                    subtitleLangIndex = 0
-                                    subtitleTrackIndex = 0
-                                } else if (latestUiState.isAiAvailable && latestUiState.aiTargetLanguageName.isNotBlank() &&
-                                    (latestUiState.isAiTranslating || latestUiState.selectedSubtitle?.let { sub ->
-                                        subtitleGroups.none { (_, items) -> items.any { (_, s) -> s.id == sub.id } }
-                                    } == true)) {
-                                    val aiLangName = latestUiState.aiTargetLanguageName
-                                    val idx = subtitleGroups.indexOfFirst { (name, _) -> name.equals(aiLangName, ignoreCase = true) }
-                                    subtitleLangIndex = if (idx >= 0) idx + 1 else 0
-                                    subtitleTrackIndex = 0
-                                } else {
-                                    val langName = getFullLanguageName(selected.lang)
-                                    val idx = subtitleGroups.indexOfFirst { (name, _) -> name.equals(langName, ignoreCase = true) }
-                                    subtitleLangIndex = if (idx >= 0) idx + 1 else 0
-                                    subtitleTrackIndex = subtitleGroups.getOrNull(subtitleLangIndex - 1)?.second
-                                        ?.indexOfFirst { (_, sub) -> sub.id == selected.id }?.coerceAtLeast(0) ?: 0
-                                }
-                                showSubtitleMenu = true
-                                // Move focus to container so all D-pad keys go to the menu handler
-                                coroutineScope.launch {
-                                    delay(50)
-                                    try { containerFocusRequester.requestFocus() } catch (_: Exception) {}
-                                }
-                            },
-                            onLeftKey = { lastPillFocusRequester.requestFocus() },
-                            onRightKey = { firstPillAfterSubs.requestFocus() },
-                            onUpKey = { trackbarFocusRequester.requestFocus() })
-
-                        // Audio track picker — only when the stream has multiple audio tracks
-                        if (hasAudioButton) {
-                            PlayerPillButton(icon = Icons.Default.Audiotrack, label = "Audio",
-                                compact = isTouchDevice,
-                                hideLabel = hideLabelsInPortrait,
-                                focusRequester = audioButtonFocusRequester,
-                                onClick = {
-                                    audioMenuIndex = selectedAudioIndex.coerceIn(0, audioTracks.lastIndex)
-                                    showAudioMenu = true
-                                    showControls = true
-                                    coroutineScope.launch {
-                                        delay(50)
-                                        try { containerFocusRequester.requestFocus() } catch (_: Exception) {}
-                                    }
-                                },
-                                onLeftKey = { subtitleButtonFocusRequester.requestFocus() },
-                                onRightKey = { sourceButtonFocusRequester.requestFocus() },
-                                onUpKey = { trackbarFocusRequester.requestFocus() })
-                        }
-
-                        // Sources
-                        PlayerPillButton(icon = Icons.Default.Folder, label = stringResource(R.string.sources),
-                            compact = isTouchDevice,
-                            hideLabel = hideLabelsInPortrait,
-                            focusRequester = sourceButtonFocusRequester,
-                            onClick = { showSourceMenu = true; showControls = true },
-                            onLeftKey = { pillBeforeSources.requestFocus() },
-                            onRightKey = { aspectButtonFocusRequester.requestFocus() },
-                            onUpKey = { trackbarFocusRequester.requestFocus() })
-
-                        // Aspect ratio (Fit / Zoom / Fill)
-                        PlayerPillButton(icon = Icons.Default.AspectRatio, label = aspectModeLabel,
-                            compact = isTouchDevice,
-                            hideLabel = hideLabelsInPortrait,
-                            focusRequester = aspectButtonFocusRequester,
-                            onClick = cycleAspectRatio,
-                            onLeftKey = { sourceButtonFocusRequester.requestFocus() },
-                            onRightKey = { speedButtonFocusRequester.requestFocus() },
-                            onUpKey = { trackbarFocusRequester.requestFocus() })
-
-                        // Playback speed picker (1x, 1.25x, 1.5x, 2x)
-                        PlayerPillButton(icon = Icons.Default.Speed, label = formatPlaybackSpeed(playbackSpeed),
-                            compact = isTouchDevice,
-                            hideLabel = hideLabelsInPortrait,
-                            focusRequester = speedButtonFocusRequester,
-                            onClick = {
-                                speedMenuIndex = playbackSpeedOptions.indexOf(playbackSpeed).coerceAtLeast(0)
-                                showSpeedMenu = true
-                                showControls = true
-                                coroutineScope.launch {
-                                    delay(50)
-                                    runCatching { containerFocusRequester.requestFocus() }
-                                }
-                            },
-                            onLeftKey = { aspectButtonFocusRequester.requestFocus() },
-                            onRightKey = {
-                                when {
-                                    hasNextEpisode -> nextEpisodeButtonFocusRequester.requestFocus()
-                                    hasPipButton -> pipButtonFocusRequester.requestFocus()
-                                    else -> subtitleButtonFocusRequester.requestFocus()
-                                }
-                            },
-                            onUpKey = { trackbarFocusRequester.requestFocus() })
-
-                        if (hasNextEpisode) {
-                            PlayerPillButton(icon = Icons.Default.SkipNext, label = stringResource(R.string.next_episode),
-                                compact = isTouchDevice,
-                                hideLabel = hideLabelsInPortrait,
-                                focusRequester = nextEpisodeButtonFocusRequester,
-                                onClick = {
-                                    val target = uiState.nextEpisodeTarget ?: return@PlayerPillButton
-                                    val selected = uiState.selectedStream
-                                    viewModel.recordNextEpisodeTransition(target.season, target.episode)
-                                    onPlayNext(target.season, target.episode, selected?.addonId?.takeIf { it.isNotBlank() }, selected?.source?.takeIf { it.isNotBlank() }, selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() })
-                                },
-                                onLeftKey = { speedButtonFocusRequester.requestFocus() },
-                                onRightKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else subtitleButtonFocusRequester.requestFocus() },
-                                onUpKey = { trackbarFocusRequester.requestFocus() })
-                        }
-
-                        // PiP — touch devices only, Android 8+
-                        if (hasPipButton) {
-                            PlayerPillButton(icon = Icons.Default.PictureInPicture, label = "PiP",
-                                compact = isTouchDevice,
-                                hideLabel = hideLabelsInPortrait,
-                                focusRequester = pipButtonFocusRequester,
-                                onClick = { enterPipMode() },
-                                onLeftKey = { if (hasNextEpisode) nextEpisodeButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
-                                onRightKey = { subtitleButtonFocusRequester.requestFocus() },
-                                onUpKey = { trackbarFocusRequester.requestFocus() })
-                        }
-
-                        // Orientation toggle — mobile devices only
-                        if (isTouchDevice && LocalDeviceType.current != com.arflix.tv.util.DeviceType.TV) {
-                            val orientationButtonFocusRequester = remember { FocusRequester() }
-                            val orientationIcon = if (isPortraitMode) Icons.Default.Fullscreen else Icons.Default.FullscreenExit
-                            val orientationLabel = if (isPortraitMode) "Fullscreen" else "Portrait"
-                            val activity = context.findActivity()
-                            
-                            PlayerPillButton(icon = orientationIcon, label = orientationLabel,
-                                compact = isTouchDevice,
-                                hideLabel = hideLabelsInPortrait,
-                                focusRequester = orientationButtonFocusRequester,
-                                onClick = {
-                                    activity?.requestedOrientation = if (isPortraitMode) {
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                    } else {
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                    }
-                                },
-                                onLeftKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
-                                onRightKey = { subtitleButtonFocusRequester.requestFocus() },
-                                onUpKey = { trackbarFocusRequester.requestFocus() })
-                        }
-                    }
-
+                    val aiLangName = latestUiState.aiTargetLanguageName
+                    val idx = subtitleGroups.indexOfFirst { (name, _) -> name.equals(aiLangName, ignoreCase = true) }
+                    subUiState.langIndex = if (idx >= 0) idx + 1 else 0
+                    subUiState.trackIndex = 0
+                } else {
+                    val langName = getFullLanguageName(selected.lang)
+                    val idx = subtitleGroups.indexOfFirst { (name, _) -> name.equals(langName, ignoreCase = true) }
+                    subUiState.langIndex = if (idx >= 0) idx + 1 else 0
+                    subUiState.trackIndex = subtitleGroups.getOrNull(subUiState.langIndex - 1)?.second
+                        ?.indexOfFirst { (_, sub) -> sub.id == selected.id }?.coerceAtLeast(0) ?: 0
+                }
+                menuState.showSubtitleMenu = true
+                coroutineScope.launch {
+                    delay(50)
+                    runCatching { focusRequesters.container.requestFocus() }
+                }
+            },
+            onOpenAudio = {
+                menuState.audioMenuIndex = selectedAudioIndex.coerceIn(0, audioTracks.lastIndex)
+                menuState.showAudioMenu = true
+                transport.showControls = true
+                coroutineScope.launch {
+                    delay(50)
+                    runCatching { focusRequesters.container.requestFocus() }
+                }
+            },
+            onOpenSources = {
+                menuState.showSourceMenu = true
+                transport.showControls = true
+            },
+            onCycleAspect = cycleAspectRatio,
+            onOpenSpeed = {
+                menuState.speedMenuIndex = playbackSpeedOptions.indexOf(menuState.playbackSpeed).coerceAtLeast(0)
+                menuState.showSpeedMenu = true
+                transport.showControls = true
+                coroutineScope.launch {
+                    delay(50)
+                    runCatching { focusRequesters.container.requestFocus() }
+                }
+            },
+            onNextEpisode = {
+                val target = uiState.nextEpisodeTarget ?: return@PlayerControlsOverlay
+                val selected = uiState.selectedStream
+                viewModel.recordNextEpisodeTransition(target.season, target.episode)
+                onPlayNext(
+                    target.season,
+                    target.episode,
+                    selected?.addonId?.takeIf { it.isNotBlank() },
+                    selected?.source?.takeIf { it.isNotBlank() },
+                    selected?.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() }
+                )
+            },
+            onEnterPip = { enterPipMode() },
+            onToggleOrientation = { isPortraitMode ->
+                context.findActivity()?.requestedOrientation = if (isPortraitMode) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 }
             }
-        }
+        )
 
         // Standalone audio-track picker (opened from the Audio pill)
         AnimatedVisibility(
-            visible = showAudioMenu,
+            visible = menuState.showAudioMenu,
             enter = fadeIn(androidx.compose.animation.core.tween(150)),
             exit = fadeOut(androidx.compose.animation.core.tween(200))
         ) {
             AudioMenu(
                 audioTracks = audioTracks,
                 selectedAudioIndex = selectedAudioIndex,
-                focusedIndex = audioMenuIndex,
+                focusedIndex = menuState.audioMenuIndex,
                 onSelectAudio = { track ->
                     userPickedAudioForStream = true
                     applyAudioTrackSelection(exoPlayer, track, audioTracks)?.let {
                         selectedAudioIndex = it
                     }
-                    showAudioMenu = false
-                    showControls = true
+                    menuState.showAudioMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        try { audioButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                        try { focusRequesters.audio.requestFocus() } catch (_: Exception) {}
                     }
                 },
                 onClose = {
-                    showAudioMenu = false
-                    showControls = true
+                    menuState.showAudioMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        try { audioButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                        try { focusRequesters.audio.requestFocus() } catch (_: Exception) {}
                     }
                 }
             )
@@ -3476,29 +2961,29 @@ fun PlayerScreen(
 
         // Playback speed picker (opened from the Speed pill)
         AnimatedVisibility(
-            visible = showSpeedMenu,
+            visible = menuState.showSpeedMenu,
             enter = fadeIn(androidx.compose.animation.core.tween(150)),
             exit = fadeOut(androidx.compose.animation.core.tween(200))
         ) {
             SpeedMenu(
                 speeds = playbackSpeedOptions,
-                selectedSpeed = playbackSpeed,
-                focusedIndex = speedMenuIndex,
+                selectedSpeed = menuState.playbackSpeed,
+                focusedIndex = menuState.speedMenuIndex,
                 onSelectSpeed = { speed ->
-                    playbackSpeed = speed
-                    showSpeedMenu = false
-                    showControls = true
+                    menuState.playbackSpeed = speed
+                    menuState.showSpeedMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        runCatching { speedButtonFocusRequester.requestFocus() }
+                        runCatching { focusRequesters.speed.requestFocus() }
                     }
                 },
                 onClose = {
-                    showSpeedMenu = false
-                    showControls = true
+                    menuState.showSpeedMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        runCatching { speedButtonFocusRequester.requestFocus() }
+                        runCatching { focusRequesters.speed.requestFocus() }
                     }
                 }
             )
@@ -3506,7 +2991,7 @@ fun PlayerScreen(
 
         // Subtitle menu (Subtitles tab + Settings tab)
         AnimatedVisibility(
-            visible = showSubtitleMenu,
+            visible = menuState.showSubtitleMenu,
             enter = fadeIn(androidx.compose.animation.core.tween(150)),
             exit = fadeOut(androidx.compose.animation.core.tween(200))
         ) {
@@ -3516,19 +3001,19 @@ fun PlayerScreen(
                 isAiTranslating = uiState.isAiTranslating,
                 isAiAvailable = uiState.isAiAvailable,
                 aiTargetLanguageName = uiState.aiTargetLanguageName,
-                activeTab = subtitleMenuTab,
+                activeTab = subUiState.menuTab,
                 subtitleGroups = subtitleGroups,
                 streamSource = uiState.selectedStream?.source ?: "",
-                subtitleLangIndex = subtitleLangIndex,
-                subtitleTrackIndex = subtitleTrackIndex,
-                subtitlePanelFocus = subtitlePanelFocus,
-                settingsRow = subtitleSettingsRow,
-                syncOffsetMs = subtitleSyncOffsetMs,
-                sizePct = subtitleSizePct,
-                verticalPct = subtitleVerticalPct,
+                subtitleLangIndex = subUiState.langIndex,
+                subtitleTrackIndex = subUiState.trackIndex,
+                subtitlePanelFocus = subUiState.panelFocus,
+                settingsRow = subUiState.settingsRow,
+                syncOffsetMs = subUiState.syncOffsetMs,
+                sizePct = subUiState.sizePct,
+                verticalPct = subUiState.verticalPct,
                 onTabChanged = { tab ->
-                    subtitleMenuTab = tab
-                    if (tab == 1) subtitleSettingsRow = 0
+                    subUiState.menuTab = tab
+                    if (tab == 1) subUiState.settingsRow = 0
                 },
                 onSelectSubtitle = { index ->
                     if (index == 0) {
@@ -3536,47 +3021,50 @@ fun PlayerScreen(
                     } else {
                         uiState.subtitles.getOrNull(index - 1)?.let { viewModel.selectSubtitle(it) }
                     }
-                    showSubtitleMenu = false
-                    showControls = true
+                    menuState.showSubtitleMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        try { subtitleButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                        try { focusRequesters.subtitle.requestFocus() } catch (_: Exception) {}
                     }
                 },
-                onSettingsRowSelect = { subtitleSettingsRow = it },
+                onSettingsRowSelect = { subUiState.settingsRow = it },
                 onOffsetDecrease = {
                     autoSyncController.clearAndCancel()
-                    subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
+                    subUiState.syncOffsetMs = (subUiState.syncOffsetMs - 100L).coerceAtLeast(-10000L)
                 },
                 onOffsetIncrease = {
                     autoSyncController.clearAndCancel()
-                    subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
+                    subUiState.syncOffsetMs = (subUiState.syncOffsetMs + 100L).coerceAtMost(10000L)
                 },
-                onSizeDecrease = { subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50) },
-                onSizeIncrease = { subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300) },
-                onVerticalDecrease = { subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0) },
-                onVerticalIncrease = { subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50) },
+                onSizeDecrease = { subUiState.sizePct = (subUiState.sizePct - 10).coerceAtLeast(50) },
+                onSizeIncrease = { subUiState.sizePct = (subUiState.sizePct + 10).coerceAtMost(300) },
+                onVerticalDecrease = { subUiState.verticalPct = (subUiState.verticalPct - 1).coerceAtLeast(0) },
+                onVerticalIncrease = { subUiState.verticalPct = (subUiState.verticalPct + 1).coerceAtMost(50) },
                 autoSyncStatus = autoSyncStatus,
                 onTriggerAutoSync = triggerAutoSync,
                 onToggleAi = { viewModel.activateAiSubtitle() },
                 onClose = {
-                    showSubtitleMenu = false
-                    showControls = true
+                    menuState.showSubtitleMenu = false
+                    transport.showControls = true
                     coroutineScope.launch {
                         delay(150)
-                        try { subtitleButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                        try { focusRequesters.subtitle.requestFocus() } catch (_: Exception) {}
                     }
                 }
             )
         }
 
         StreamSelector(
-            isVisible = showSourceMenu,
+            isVisible = menuState.showSourceMenu,
             streams = uiState.streams,
             selectedStream = uiState.selectedStream,
             isLoading = uiState.isLoadingStreams,
             hasStreamingAddons = !uiState.isSetupError,
             addonOrderedIds = uiState.addonOrderedIds,
+            completedAddons = uiState.completedAddons,
+            totalAddons = uiState.totalAddons,
+            addonStatuses = uiState.addonStatuses,
             isEpisode = mediaType == MediaType.TV,
             maxQualityCap = uiState.autoPlayMaxQuality,
             title = uiState.title,
@@ -3590,28 +3078,57 @@ fun PlayerScreen(
             },
             onSelect = { stream: StreamSource ->
                 userSelectedSourceManually = true
-                playbackIssueReported = false
-                startupRecoverAttempted = false
-                startupHardFailureReported = false
-                startupSameSourceRetryCount = 0
-                startupSameSourceRefreshAttempted = false
-                startupUrlLock = null
-                rebufferRecoverAttempted = false
-                longRebufferCount = 0
+                recovery.playbackIssueReported = false
+                recovery.startupRecoverAttempted = false
+                recovery.startupHardFailureReported = false
+                recovery.startupSameSourceRetryCount = 0
+                recovery.startupSameSourceRefreshAttempted = false
+                recovery.startupUrlLock = null
+                recovery.rebufferRecoverAttempted = false
+                recovery.longRebufferCount = 0
                 viewModel.selectStream(stream, exoPlayer.currentPosition)
-                showSourceMenu = false
-                showControls = false
+                menuState.showSourceMenu = false
+                transport.showControls = false
                 coroutineScope.launch {
                     delay(100)
-                    runCatching { containerFocusRequester.requestFocus() }
+                    runCatching { focusRequesters.container.requestFocus() }
+                }
+            },
+            onSelectBest = { stream: StreamSource ->
+                // Selecting "Play best for this device" keeps auto-failover enabled so if
+                // this link fails, the player automatically tries #2 best -> #3 best -> ...
+                val initialIdx = uiState.streams.indexOfFirst {
+                    it === stream || (it.url == stream.url && it.source == stream.source)
+                }
+                userSelectedSourceManually = false
+                currentStreamIndex = initialIdx.coerceAtLeast(0)
+                recovery.triedStreamIndexes = if (initialIdx >= 0) setOf(initialIdx) else emptySet()
+                recovery.autoAdvanceAttempts = 0
+                recovery.playbackIssueReported = false
+                recovery.startupRecoverAttempted = false
+                recovery.startupHardFailureReported = false
+                recovery.startupSameSourceRetryCount = 0
+                recovery.startupSameSourceRefreshAttempted = false
+                recovery.startupUrlLock = null
+                recovery.pendingStartupFailover = false
+                recovery.pendingStartupFailoverMessage = null
+                recovery.pendingStartupFailureRecorded = false
+                recovery.rebufferRecoverAttempted = false
+                recovery.longRebufferCount = 0
+                viewModel.selectStream(stream, exoPlayer.currentPosition)
+                menuState.showSourceMenu = false
+                transport.showControls = false
+                coroutineScope.launch {
+                    delay(100)
+                    runCatching { focusRequesters.container.requestFocus() }
                 }
             },
             onClose = {
-                showSourceMenu = false
-                showControls = true
+                menuState.showSourceMenu = false
+                transport.showControls = true
                 coroutineScope.launch {
                     delay(150)
-                    runCatching { sourceButtonFocusRequester.requestFocus() }
+                    runCatching { focusRequesters.source.requestFocus() }
                 }
             }
         )
@@ -3622,269 +3139,1054 @@ fun PlayerScreen(
         // the ended frame. Placed after StreamSelector so it renders above the player
         // but below any error/source overlays that might appear simultaneously.
         NextEpisodeOverlay(
-            isVisible = showNextEpisodePrompt,
+            isVisible = nextEpState.showPrompt,
             showTitle = uiState.title,
             // We only know the current episode's title at this point; fetching the next
             // episode's metadata would require an extra TMDB round-trip during playback.
             // Fall back to a generic "Episode N" label — the show title, S/E number, and
             // backdrop image still give users enough context to decide Continue/Cancel.
-            episodeTitle = "Episode $pendingNextEpisode",
-            seasonNumber = pendingNextSeason,
-            episodeNumber = pendingNextEpisode,
+            episodeTitle = "Episode ${nextEpState.pendingEpisode}",
+            seasonNumber = nextEpState.pendingSeason,
+            episodeNumber = nextEpState.pendingEpisode,
             episodeImage = uiState.backdropUrl,
             countdownSeconds = uiState.autoPlayNextCountdownSec,
-            focusedButtonOverride = nextEpisodePromptButton,
-            onFocusedButtonChange = { nextEpisodePromptButton = it },
+            focusedButtonOverride = nextEpState.promptButton,
+            onFocusedButtonChange = { nextEpState.promptButton = it },
             onPlayNext = {
-                showNextEpisodePrompt = false
-                viewModel.recordNextEpisodeTransition(pendingNextSeason, pendingNextEpisode)
+                nextEpState.showPrompt = false
+                viewModel.recordNextEpisodeTransition(nextEpState.pendingSeason, nextEpState.pendingEpisode)
                 onPlayNext(
-                    pendingNextSeason,
-                    pendingNextEpisode,
-                    pendingNextAddonId,
-                    pendingNextSourceName,
-                    pendingNextBingeGroup
+                    nextEpState.pendingSeason,
+                    nextEpState.pendingEpisode,
+                    nextEpState.pendingAddonId,
+                    nextEpState.pendingSourceName,
+                    nextEpState.pendingBingeGroup
                 )
             },
             onCancel = {
-                showNextEpisodePrompt = false
-                nextEpisodePromptDismissed = true
+                nextEpState.showPrompt = false
+                nextEpState.dismissed = true
                 // Stay on the ended frame — user can hit Back to leave the player.
             }
         )
 
-        // Volume indicator
-        AnimatedVisibility(
-            visible = showVolumeIndicator,
-            enter = fadeIn(androidx.compose.animation.core.tween(150)),
-            exit = fadeOut(androidx.compose.animation.core.tween(200)),
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 48.dp)
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
+        PlayerVolumeAspectSkipErrorOverlays(
+            showVolumeIndicator = volumeState.showVolumeIndicator,
+            isMuted = volumeState.isMuted,
+            currentVolume = volumeState.currentVolume,
+            maxVolume = maxVolume,
+            playerAccent = playerAccent,
+            showAspectIndicator = volumeState.showAspectIndicator,
+            aspectModeLabel = aspectModeLabel,
+            showSkipOverlay = transport.showSkipOverlay,
+            skipAmount = transport.skipAmount,
+            duration = transport.duration,
+            skipPreviewPosition = transport.skipPreviewPosition,
+            currentPosition = transport.currentPosition,
+            error = uiState.error,
+            isSetupError = uiState.isSetupError,
+            errorModalFocusIndex = errorModalFocusIndex,
+            onRetry = { viewModel.retry() },
+            onBack = onBack
+        )
+    }
+}
+
+private class PlayerTransportState {
+    var isPlaying by mutableStateOf(false)
+    var isBuffering by mutableStateOf(true)
+    var hasPlaybackStarted by mutableStateOf(false)
+    var showControls by mutableStateOf(false)
+    var controlsInteractionTick by mutableIntStateOf(0)
+    var focusPillRowOnShow by mutableStateOf(false)
+    var currentPosition by mutableLongStateOf(0L)
+    var duration by mutableLongStateOf(0L)
+    var progress by mutableFloatStateOf(0f)
+    var skipAmount by mutableIntStateOf(0)
+    var showSkipOverlay by mutableStateOf(false)
+    var lastSkipTime by mutableLongStateOf(0L)
+    var skipStartPosition by mutableLongStateOf(0L)
+    var skipPreviewPosition by mutableLongStateOf(0L)
+    var isControlScrubbing by mutableStateOf(false)
+    var scrubPreviewPosition by mutableLongStateOf(0L)
+    var controlsSeekJob by mutableStateOf<Job?>(null)
+}
+
+private class PlayerVolumeState(initialVolume: Int) {
+    var currentVolume by mutableIntStateOf(initialVolume)
+    var showVolumeIndicator by mutableStateOf(false)
+    var showAspectIndicator by mutableStateOf(false)
+    var aspectIndicatorTrigger by mutableIntStateOf(0)
+    var isMuted by mutableStateOf(false)
+    var volumeBeforeMute by mutableIntStateOf(initialVolume)
+}
+
+private class PlayerMenuState {
+    var focusedButton by mutableIntStateOf(0)
+    var showSubtitleMenu by mutableStateOf(false)
+    var showAudioMenu by mutableStateOf(false)
+    var audioMenuIndex by mutableIntStateOf(0)
+    var playbackSpeed by mutableFloatStateOf(1f)
+    var showSpeedMenu by mutableStateOf(false)
+    var speedMenuIndex by mutableIntStateOf(0)
+    var showSourceMenu by mutableStateOf(false)
+}
+
+private class PlayerNextEpisodeState {
+    var showPrompt by mutableStateOf(false)
+    var dismissed by mutableStateOf(false)
+    var pendingSeason by mutableIntStateOf(0)
+    var pendingEpisode by mutableIntStateOf(0)
+    var pendingAddonId by mutableStateOf<String?>(null)
+    var pendingSourceName by mutableStateOf<String?>(null)
+    var pendingBingeGroup by mutableStateOf<String?>(null)
+    var promptButton by mutableIntStateOf(0)
+}
+
+private class PlayerSubtitleUiState(initialVerticalPct: Int) {
+    var menuTab by mutableIntStateOf(0)
+    var langIndex by mutableIntStateOf(0)
+    var trackIndex by mutableIntStateOf(0)
+    var panelFocus by mutableIntStateOf(0)
+    var settingsRow by mutableIntStateOf(0)
+    var syncOffsetMs by mutableLongStateOf(0L)
+    var sizePct by mutableIntStateOf(100)
+    var verticalPct by mutableIntStateOf(initialVerticalPct)
+}
+
+private class PlayerRecoveryState {
+    var streamSelectedTime by mutableStateOf<Long?>(null)
+    var playbackIssueReported by mutableStateOf(false)
+    var startupRecoverAttempted by mutableStateOf(false)
+    var startupHardFailureReported by mutableStateOf(false)
+    var startupSameSourceRetryCount by mutableIntStateOf(0)
+    var startupSameSourceRefreshAttempted by mutableStateOf(false)
+    var startupUrlLock by mutableStateOf<String?>(null)
+    var pendingStartupFailover by mutableStateOf(false)
+    var pendingStartupFailoverMessage by mutableStateOf<String?>(null)
+    var pendingStartupFailureRecorded by mutableStateOf(false)
+    var dvStartupFallbackStage by mutableIntStateOf(0)
+    var midPlaybackRecoveryAttempts by mutableIntStateOf(0)
+    var blackVideoRecoveryStage by mutableIntStateOf(0)
+    var blackVideoReadySinceMs by mutableStateOf<Long?>(null)
+    var rebufferRecoverAttempted by mutableStateOf(false)
+    var longRebufferCount by mutableIntStateOf(0)
+    var autoAdvanceAttempts by mutableIntStateOf(0)
+    var triedStreamIndexes by mutableStateOf<Set<Int>>(emptySet())
+    var isAutoAdvancing by mutableStateOf(false)
+    var lastProgressReportSecond by mutableLongStateOf(-1L)
+}
+
+private class PlayerFocusRequesters {
+    val play = FocusRequester()
+    val trackbar = FocusRequester()
+    val subtitle = FocusRequester()
+    val source = FocusRequester()
+    val rewind = FocusRequester()
+    val forward = FocusRequester()
+    val aspect = FocusRequester()
+    val speed = FocusRequester()
+    val nextEpisode = FocusRequester()
+    val container = FocusRequester()
+    val skipIntro = FocusRequester()
+    val audio = FocusRequester()
+    val pip = FocusRequester()
+}
+
+private class PlayerMediaFactories(context: Context) {
+    val baseRequestHeaders = mapOf(
+        "Accept" to "*/*",
+        "Accept-Encoding" to "identity",
+        "Connection" to "keep-alive"
+    )
+    private val playbackCookieJar = PlaybackCookieJar()
+    private val playbackHttpClient = OkHttpProvider.playbackClient.newBuilder()
+        .cookieJar(playbackCookieJar)
+        .build()
+    val httpDataSourceFactory = OkHttpDataSource.Factory(playbackHttpClient)
+        .setUserAgent(OkHttpProvider.userAgent)
+        .setDefaultRequestProperties(baseRequestHeaders)
+    private val mediaCache = PlaybackCacheSingleton.getInstance(context)
+    private val cacheDataSourceFactory = CacheDataSource.Factory()
+        .setCache(mediaCache)
+        .setUpstreamDataSourceFactory(httpDataSourceFactory)
+        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    val directProgressiveFactory = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+    val localFileFactory = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(context))
+    val hlsFactory = HlsMediaSource.Factory(httpDataSourceFactory)
+        .setAllowChunklessPreparation(true)
+    private val offlineHlsDataSourceFactory = CacheDataSource.Factory()
+        .setCache(com.arflix.tv.util.DownloadCacheSingleton.getInstance(context))
+        .setUpstreamDataSourceFactory(httpDataSourceFactory)
+        .setCacheWriteDataSinkFactory(null)
+    val offlineHlsFactory = HlsMediaSource.Factory(offlineHlsDataSourceFactory)
+    val offlineHlsWithSubsFactory = DefaultMediaSourceFactory(
+        DefaultDataSource.Factory(context, offlineHlsDataSourceFactory)
+    )
+    val dashFactory = DashMediaSource.Factory(httpDataSourceFactory)
+    val mediaSourceFactory = DefaultMediaSourceFactory(context)
+        .setDataSourceFactory(cacheDataSourceFactory)
+}
+
+@Composable
+private fun BoxScope.PlayerControlsOverlay(
+    visible: Boolean,
+    uiState: PlayerUiState,
+    mediaType: MediaType,
+    seasonNumber: Int?,
+    episodeNumber: Int?,
+    hasPlaybackStarted: Boolean,
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    isTouchDevice: Boolean,
+    isCasting: Boolean,
+    castAvailable: Boolean,
+    castBlocked: Boolean,
+    castDeviceName: String?,
+    playerAccent: Color,
+    clockFormat: String,
+    duration: Long,
+    currentPosition: Long,
+    progress: Float,
+    isControlScrubbing: Boolean,
+    scrubPreviewPosition: Long,
+    aspectModeLabel: String,
+    playbackSpeed: Float,
+    hasAudioButton: Boolean,
+    rewindButtonFocusRequester: FocusRequester,
+    playButtonFocusRequester: FocusRequester,
+    forwardButtonFocusRequester: FocusRequester,
+    trackbarFocusRequester: FocusRequester,
+    subtitleButtonFocusRequester: FocusRequester,
+    audioButtonFocusRequester: FocusRequester,
+    sourceButtonFocusRequester: FocusRequester,
+    aspectButtonFocusRequester: FocusRequester,
+    speedButtonFocusRequester: FocusRequester,
+    nextEpisodeButtonFocusRequester: FocusRequester,
+    pipButtonFocusRequester: FocusRequester,
+    skipIntroFocusRequester: FocusRequester,
+    onFocusButtonChanged: (Int) -> Unit,
+    onQueueSeek: (Long) -> Unit,
+    onCommitSeekNow: () -> Unit,
+    onScrubStart: (Long) -> Unit,
+    onScrubDelta: (Long) -> Unit,
+    onScrubEnd: () -> Unit,
+    onScrubTap: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onToggleCast: () -> Unit,
+    onOpenSubtitles: () -> Unit,
+    onOpenAudio: () -> Unit,
+    onOpenSources: () -> Unit,
+    onCycleAspect: () -> Unit,
+    onOpenSpeed: () -> Unit,
+    onNextEpisode: () -> Unit,
+    onEnterPip: () -> Unit,
+    onToggleOrientation: (Boolean) -> Unit
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(androidx.compose.animation.core.tween(150)),
+        exit = fadeOut(androidx.compose.animation.core.tween(200))
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Top info
+            Row(
                 modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                    .padding(16.dp)
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (isTouchDevice) 20.dp else 28.dp,
+                        top = if (isTouchDevice) 18.dp else 30.dp,
+                        end = if (isTouchDevice) 24.dp else 48.dp
+                    )
+                    .zIndex(4f),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
             ) {
-                Icon(
-                    imageVector = when {
-                        isMuted || currentVolume == 0 -> Icons.Default.VolumeMute
-                        currentVolume < maxVolume / 2 -> Icons.Default.VolumeDown
-                        else -> Icons.Default.VolumeUp
-                    },
-                    contentDescription = "Volume",
-                    tint = Color.White,
-                    modifier = Modifier.size(32.dp)
+                val isPaused = hasPlaybackStarted && !isPlaying && !isBuffering
+
+                PlayerMetadataChrome(
+                    uiState = uiState,
+                    mediaType = mediaType,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    isPaused = isPaused,
+                    accentColor = playerAccent,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+
+                // Right side - Cast button (mobile) + Ends At + Clock
+                Column(horizontalAlignment = Alignment.End) {
+                    val currentTime = remember { mutableStateOf("") }
+                    val endsAtTime = remember { mutableStateOf("") }
+                    LaunchedEffect(duration, currentPosition, clockFormat) {
+                        while (true) {
+                            val now = System.currentTimeMillis()
+                            currentTime.value = formatPlayerClockTime(now, clockFormat)
+                            if (duration > 0 && currentPosition >= 0) {
+                                val remainingMs = (duration - currentPosition).coerceAtLeast(0L)
+                                endsAtTime.value = formatPlayerClockTime(now + remainingMs, clockFormat)
+                            } else {
+                                endsAtTime.value = ""
+                            }
+                            delay(1000)
+                        }
+                    }
+
+                    if (isTouchDevice && castAvailable && !castBlocked) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(bottom = if (endsAtTime.value.isNotBlank()) 4.dp else 0.dp)
+                        ) {
+                            if (castDeviceName != null) {
+                                androidx.tv.material3.Text(
+                                    text = castDeviceName,
+                                    style = ArflixTypography.caption.copy(fontSize = 11.sp),
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    maxLines = 1
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isCasting) Color.White.copy(alpha = 0.2f) else Color.Transparent)
+                                    .clickable(onClick = onToggleCast),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isCasting) Icons.Default.CastConnected else Icons.Default.Cast,
+                                    contentDescription = if (isCasting) "Stop casting" else "Cast to TV",
+                                    tint = if (isCasting) playerAccent else Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isTouchDevice) {
+                        Text(
+                            currentTime.value,
+                            style = ArflixTypography.sectionTitle.copy(
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = TextPrimary.copy(alpha = 0.92f),
+                            maxLines = 1
+                        )
+                    }
+                    if (endsAtTime.value.isNotBlank()) {
+                        Text(
+                            "${stringResource(R.string.ends_at)} ${endsAtTime.value}",
+                            style = ArflixTypography.caption.copy(fontSize = 12.sp),
+                            color = TextPrimary.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            // Center transport controls — hidden while buffering so they don't overlap the logo.
+            if (!isBuffering) {
+                Row(
+                    modifier = Modifier.align(Alignment.Center),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (isTouchDevice) 76.dp else 92.dp)
+                ) {
+                    val seekBtn = if (isTouchDevice) 52.dp else 56.dp
+                    val seekIcon = if (isTouchDevice) 38.dp else 42.dp
+                    val playBtn = if (isTouchDevice) 68.dp else 76.dp
+                    val playIcon = if (isTouchDevice) 54.dp else 60.dp
+
+                    PlayerIconButton(
+                        icon = Icons.Default.Replay10,
+                        contentDescription = "Rewind 10s",
+                        focusRequester = rewindButtonFocusRequester,
+                        size = seekBtn,
+                        iconSize = seekIcon,
+                        tintUnfocused = Color.White,
+                        onFocusChanged = {},
+                        onClick = { onQueueSeek(-10_000L) },
+                        onRightKey = { playButtonFocusRequester.requestFocus() },
+                        onDownKey = { trackbarFocusRequester.requestFocus() }
+                    )
+
+                    PlayerIconButton(
+                        icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        focusRequester = playButtonFocusRequester,
+                        size = playBtn,
+                        iconSize = playIcon,
+                        tintUnfocused = Color.White,
+                        onFocusChanged = { if (it) onFocusButtonChanged(0) },
+                        onClick = onTogglePlayPause,
+                        onLeftKey = { rewindButtonFocusRequester.requestFocus() },
+                        onRightKey = { forwardButtonFocusRequester.requestFocus() },
+                        onDownKey = { trackbarFocusRequester.requestFocus() },
+                        onUpKey = {
+                            val sv = uiState.activeSkipInterval != null && !uiState.skipIntervalDismissed
+                            if (sv) skipIntroFocusRequester.requestFocus()
+                        }
+                    )
+
+                    PlayerIconButton(
+                        icon = Icons.Default.Forward10,
+                        contentDescription = "Forward 10s",
+                        focusRequester = forwardButtonFocusRequester,
+                        size = seekBtn,
+                        iconSize = seekIcon,
+                        tintUnfocused = Color.White,
+                        onFocusChanged = {},
+                        onClick = { onQueueSeek(10_000L) },
+                        onLeftKey = { playButtonFocusRequester.requestFocus() },
+                        onDownKey = { trackbarFocusRequester.requestFocus() }
+                    )
+                }
+            }
+
+            // Bottom controls
+            val config = LocalConfiguration.current
+            val isPortraitMode = config.screenHeightDp > config.screenWidthDp
+            val hideLabelsInPortrait = isTouchDevice && isPortraitMode
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = if (isTouchDevice) arrayOf(
+                                0.0f to Color.Transparent,
+                                0.2f to Color.Black.copy(alpha = 0.5f),
+                                1.0f to Color.Black.copy(alpha = 0.85f)
+                            ) else arrayOf(
+                                0.0f to Color.Transparent,
+                                0.3f to Color.Black.copy(alpha = 0.2f),
+                                1.0f to Color.Black.copy(alpha = 0.7f)
+                            )
+                        )
+                    )
+                    .padding(horizontal = if (isTouchDevice) 24.dp else 48.dp)
+                    .padding(top = if (isTouchDevice) 16.dp else 24.dp, bottom = if (isTouchDevice) 32.dp else 24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = formatTime(if (isControlScrubbing) scrubPreviewPosition else currentPosition),
+                        style = ArflixTypography.label.copy(fontSize = if (isTouchDevice) 12.sp else 13.sp),
+                        color = Color.White.copy(alpha = 0.9f),
+                        maxLines = 1,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                    Text(
+                        text = formatTime(duration),
+                        style = ArflixTypography.label.copy(fontSize = if (isTouchDevice) 12.sp else 13.sp),
+                        color = Color.White.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(if (isTouchDevice) 2.dp else 4.dp))
+
+                var trackbarFocused by remember { mutableStateOf(false) }
+                var trackbarWidthPx by remember { mutableIntStateOf(0) }
                 Box(
                     modifier = Modifier
-                        .width(8.dp)
-                        .height(100.dp)
-                        .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(4.dp))
+                        .fillMaxWidth()
+                        .height(if (isTouchDevice) 28.dp else 20.dp)
+                        .onSizeChanged { trackbarWidthPx = it.width }
+                        .focusRequester(trackbarFocusRequester)
+                        .onFocusChanged { state ->
+                            trackbarFocused = state.isFocused
+                            if (!state.isFocused && isControlScrubbing) onCommitSeekNow()
+                        }
+                        .focusable()
+                        .pointerInput(duration, isCasting) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { offset ->
+                                    if (duration > 0L && trackbarWidthPx > 0) {
+                                        onScrubStart(((offset.x / trackbarWidthPx).coerceIn(0f, 1f) * duration).toLong())
+                                    }
+                                },
+                                onDragEnd = onScrubEnd,
+                                onDragCancel = onScrubEnd,
+                                onHorizontalDrag = { _, dragAmount ->
+                                    if (duration > 0L && trackbarWidthPx > 0) {
+                                        onScrubDelta((dragAmount / trackbarWidthPx * duration).toLong())
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(duration, isCasting) {
+                            detectTapGestures { offset ->
+                                if (duration > 0L && trackbarWidthPx > 0) {
+                                    onScrubTap(((offset.x / trackbarWidthPx).coerceIn(0f, 1f) * duration).toLong())
+                                }
+                            }
+                        }
+                        .onKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && trackbarFocused) {
+                                when (event.key) {
+                                    Key.DirectionLeft -> { onQueueSeek(-10_000L); true }
+                                    Key.DirectionRight -> { onQueueSeek(10_000L); true }
+                                    Key.Enter, Key.DirectionCenter -> { onCommitSeekNow(); true }
+                                    Key.DirectionUp -> {
+                                        if (!isBuffering) runCatching { playButtonFocusRequester.requestFocus() }
+                                        true
+                                    }
+                                    Key.DirectionDown -> {
+                                        runCatching { subtitleButtonFocusRequester.requestFocus() }
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            } else false
+                        }
+                        .background(Color.Transparent),
+                    contentAlignment = Alignment.Center
                 ) {
+                    val barHeight = if (trackbarFocused) 8.dp else if (isTouchDevice) 6.dp else 4.dp
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .fillMaxSize((currentVolume.toFloat() / maxVolume).coerceIn(0f, 1f))
-                            .background(playerAccent, RoundedCornerShape(4.dp))
-                            .align(Alignment.BottomCenter)
+                            .height(barHeight)
+                            .background(Color.White.copy(alpha = if (trackbarFocused) 0.25f else 0.15f), RoundedCornerShape(3.dp))
                     )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = if (isMuted) "Muted" else "${currentVolume * 100 / maxVolume}%",
-                    style = ArflixTypography.caption,
-                    color = Color.White
-                )
-            }
-        }
-
-        // Aspect ratio indicator - brief center popup
-        AnimatedVisibility(
-            visible = showAspectIndicator,
-            enter = fadeIn(androidx.compose.animation.core.tween(150)),
-            exit = fadeOut(androidx.compose.animation.core.tween(200)),
-            modifier = Modifier.align(Alignment.Center)
-        ) {
-            Box(
-                modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 24.dp, vertical = 14.dp)
-            ) {
-                Text(
-                    text = aspectModeLabel,
-                    style = ArflixTypography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Medium),
-                    color = Color.White
-                )
-            }
-        }
-
-        // Skip overlay — floats near the bottom while the user spams ±10s.
-        // Now sits ~48dp from the bottom (was 120dp, which wasted vertical
-        // space and felt too detached). Time labels flanking the progress
-        // bar show exactly how far along the user is.
-        AnimatedVisibility(
-            visible = showSkipOverlay,
-            enter = fadeIn(androidx.compose.animation.core.tween(150)),
-            exit = fadeOut(androidx.compose.animation.core.tween(200)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 48.dp)
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .fillMaxWidth(0.72f)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
-            ) {
-                Text(
-                    text = if (skipAmount >= 0) "+${skipAmount}s" else "${skipAmount}s",
-                    style = ArflixTypography.sectionTitle.copy(
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Bold,
-                        shadow = Shadow(
-                            color = Color.Black,
-                            offset = Offset(2f, 2f),
-                            blurRadius = 8f
-                        )
-                    ),
-                    color = Color.White
-                )
-
-                if (duration > 0L) {
-                    val previewPosition = skipPreviewPosition
-                        .takeIf { it > 0L }
-                        ?: currentPosition
-                    val previewProgress = (previewPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                    val frac = if (duration > 0) {
+                        ((if (isControlScrubbing) scrubPreviewPosition else currentPosition).toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                    } else progress
+                    Box(
+                        modifier = Modifier.fillMaxWidth().height(barHeight).align(Alignment.Center),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Text(
-                            text = formatTime(previewPosition),
-                            style = ArflixTypography.caption.copy(
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = Color.White,
-                        )
                         Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(5.dp)
-                                .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(3.dp))
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(previewProgress)
-                                    .height(5.dp)
-                                    .background(Color.White, RoundedCornerShape(3.dp))
-                            )
-                        }
-                        Text(
-                            text = formatTime(duration),
-                            style = ArflixTypography.caption.copy(
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = Color.White.copy(alpha = 0.75f),
+                                .fillMaxWidth(frac)
+                                .fillMaxHeight()
+                                .background(if (trackbarFocused) playerAccent else playerAccent.copy(alpha = 0.8f), RoundedCornerShape(3.dp))
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(if (isTouchDevice) 10.dp else 12.dp))
+
+                val hasPipButton = isTouchDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                val hasNextEpisode = mediaType == MediaType.TV && uiState.nextEpisodeTarget != null
+                val firstPillAfterSubs = if (hasAudioButton) audioButtonFocusRequester else sourceButtonFocusRequester
+                val pillBeforeSources = if (hasAudioButton) audioButtonFocusRequester else subtitleButtonFocusRequester
+                val lastPillFocusRequester = when {
+                    hasPipButton -> pipButtonFocusRequester
+                    hasNextEpisode -> nextEpisodeButtonFocusRequester
+                    else -> speedButtonFocusRequester
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(28.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(28.dp))
+                        .padding(horizontal = if (isTouchDevice) 8.dp else 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (isTouchDevice) 2.dp else 4.dp)
+                ) {
+                    PlayerPillButton(
+                        icon = Icons.Default.ClosedCaption,
+                        label = "Subs",
+                        compact = isTouchDevice,
+                        hideLabel = hideLabelsInPortrait,
+                        focusRequester = subtitleButtonFocusRequester,
+                        onFocusChanged = { if (it) onFocusButtonChanged(1) },
+                        onClick = onOpenSubtitles,
+                        onLeftKey = { lastPillFocusRequester.requestFocus() },
+                        onRightKey = { firstPillAfterSubs.requestFocus() },
+                        onUpKey = { trackbarFocusRequester.requestFocus() }
+                    )
+
+                    if (hasAudioButton) {
+                        PlayerPillButton(
+                            icon = Icons.Default.Audiotrack,
+                            label = "Audio",
+                            compact = isTouchDevice,
+                            hideLabel = hideLabelsInPortrait,
+                            focusRequester = audioButtonFocusRequester,
+                            onClick = onOpenAudio,
+                            onLeftKey = { subtitleButtonFocusRequester.requestFocus() },
+                            onRightKey = { sourceButtonFocusRequester.requestFocus() },
+                            onUpKey = { trackbarFocusRequester.requestFocus() }
+                        )
+                    }
+
+                    PlayerPillButton(
+                        icon = Icons.Default.Folder,
+                        label = stringResource(R.string.sources),
+                        compact = isTouchDevice,
+                        hideLabel = hideLabelsInPortrait,
+                        focusRequester = sourceButtonFocusRequester,
+                        onClick = onOpenSources,
+                        onLeftKey = { pillBeforeSources.requestFocus() },
+                        onRightKey = { aspectButtonFocusRequester.requestFocus() },
+                        onUpKey = { trackbarFocusRequester.requestFocus() }
+                    )
+
+                    PlayerPillButton(
+                        icon = Icons.Default.AspectRatio,
+                        label = aspectModeLabel,
+                        compact = isTouchDevice,
+                        hideLabel = hideLabelsInPortrait,
+                        focusRequester = aspectButtonFocusRequester,
+                        onClick = onCycleAspect,
+                        onLeftKey = { sourceButtonFocusRequester.requestFocus() },
+                        onRightKey = { speedButtonFocusRequester.requestFocus() },
+                        onUpKey = { trackbarFocusRequester.requestFocus() }
+                    )
+
+                    PlayerPillButton(
+                        icon = Icons.Default.Speed,
+                        label = formatPlaybackSpeed(playbackSpeed),
+                        compact = isTouchDevice,
+                        hideLabel = hideLabelsInPortrait,
+                        focusRequester = speedButtonFocusRequester,
+                        onClick = onOpenSpeed,
+                        onLeftKey = { aspectButtonFocusRequester.requestFocus() },
+                        onRightKey = {
+                            when {
+                                hasNextEpisode -> nextEpisodeButtonFocusRequester.requestFocus()
+                                hasPipButton -> pipButtonFocusRequester.requestFocus()
+                                else -> subtitleButtonFocusRequester.requestFocus()
+                            }
+                        },
+                        onUpKey = { trackbarFocusRequester.requestFocus() }
+                    )
+
+                    if (hasNextEpisode) {
+                        PlayerPillButton(
+                            icon = Icons.Default.SkipNext,
+                            label = stringResource(R.string.next_episode),
+                            compact = isTouchDevice,
+                            hideLabel = hideLabelsInPortrait,
+                            focusRequester = nextEpisodeButtonFocusRequester,
+                            onClick = onNextEpisode,
+                            onLeftKey = { speedButtonFocusRequester.requestFocus() },
+                            onRightKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else subtitleButtonFocusRequester.requestFocus() },
+                            onUpKey = { trackbarFocusRequester.requestFocus() }
+                        )
+                    }
+
+                    if (hasPipButton) {
+                        PlayerPillButton(
+                            icon = Icons.Default.PictureInPicture,
+                            label = "PiP",
+                            compact = isTouchDevice,
+                            hideLabel = hideLabelsInPortrait,
+                            focusRequester = pipButtonFocusRequester,
+                            onClick = onEnterPip,
+                            onLeftKey = { if (hasNextEpisode) nextEpisodeButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
+                            onRightKey = { subtitleButtonFocusRequester.requestFocus() },
+                            onUpKey = { trackbarFocusRequester.requestFocus() }
+                        )
+                    }
+
+                    if (isTouchDevice && LocalDeviceType.current != com.arflix.tv.util.DeviceType.TV) {
+                        val orientationButtonFocusRequester = remember { FocusRequester() }
+                        val orientationIcon = if (isPortraitMode) Icons.Default.Fullscreen else Icons.Default.FullscreenExit
+                        val orientationLabel = if (isPortraitMode) "Fullscreen" else "Portrait"
+
+                        PlayerPillButton(
+                            icon = orientationIcon,
+                            label = orientationLabel,
+                            compact = isTouchDevice,
+                            hideLabel = hideLabelsInPortrait,
+                            focusRequester = orientationButtonFocusRequester,
+                            onClick = { onToggleOrientation(isPortraitMode) },
+                            onLeftKey = { if (hasPipButton) pipButtonFocusRequester.requestFocus() else speedButtonFocusRequester.requestFocus() },
+                            onRightKey = { subtitleButtonFocusRequester.requestFocus() },
+                            onUpKey = { trackbarFocusRequester.requestFocus() }
                         )
                     }
                 }
             }
         }
+    }
+}
 
-        // Error modal — friendly setup guide for no-addons, red error for actual playback failures
-        AnimatedVisibility(
-            visible = uiState.error != null,
-            enter = fadeIn(androidx.compose.animation.core.tween(150)),
-            exit = fadeOut(androidx.compose.animation.core.tween(200))
+@Composable
+private fun BoxScope.PlayerLoadingAndStatusOverlays(
+    uiState: PlayerUiState,
+    mediaType: MediaType,
+    hasPlaybackStarted: Boolean,
+    isBuffering: Boolean,
+    showControls: Boolean,
+    isTouchDevice: Boolean,
+    isTranslatingLive: Boolean,
+    skipIntroFocusRequester: FocusRequester,
+    onSkipIntro: (Long) -> Unit,
+    onNextEpisode: () -> Unit,
+    onDismissAiError: () -> Unit
+) {
+    // Loading screen overlay - keep visible until player is fully started.
+    if (uiState.isLoading || uiState.selectedStreamUrl == null || !hasPlaybackStarted) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
         ) {
-            val isSetup = uiState.isSetupError
-            val accentColor = if (isSetup) Color(0xFF3B82F6) else Color(0xFFEF4444) // blue vs red
+            if (uiState.backdropUrl != null) {
+                AsyncImage(
+                    model = uiState.backdropUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.7f))
+                )
+            }
+
+            PulsingLogo(
+                logoUrl = uiState.logoUrl,
+                title = uiState.title,
+                progress = if (uiState.showLoadingStats) uiState.streamProgress else null,
+                phaseLabel = if (uiState.showLoadingStats) uiState.streamLoadPhase else null
+            )
+        }
+    }
+
+    // Buffering indicator - only show after playback has started (mid-stream buffering)
+    if (isBuffering && hasPlaybackStarted && uiState.selectedStreamUrl != null) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            PulsingLogo(logoUrl = uiState.logoUrl, title = uiState.title)
+        }
+    }
+
+    // Skip intro/recap overlay — only after playback has started.
+    if (hasPlaybackStarted) {
+        val activeSkip = uiState.activeSkipInterval
+        SkipIntroButton(
+            interval = activeSkip,
+            dismissed = uiState.skipIntervalDismissed,
+            controlsVisible = showControls,
+            onSkip = {
+                val end = activeSkip?.endMs ?: return@SkipIntroButton
+                onSkipIntro(end)
+            },
+            showNextEpisode = mediaType == MediaType.TV && activeSkip?.isOutro() == true &&
+                uiState.nextEpisodeTarget != null,
+            onNextEpisode = onNextEpisode,
+            focusRequester = skipIntroFocusRequester,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .zIndex(5f)
+                .padding(end = if (isTouchDevice) 24.dp else 48.dp, bottom = if (showControls) 150.dp else 32.dp)
+        )
+    }
+
+    // AI Translating badge — shown in top-right while subtitle translation is in progress
+    AnimatedVisibility(
+        visible = hasPlaybackStarted && uiState.isAiTranslating && isTranslatingLive,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(top = 12.dp, end = 16.dp)
+            .zIndex(6f)
+    ) {
+        Row(
+            modifier = Modifier
+                .background(
+                    color = Color.Black.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(20.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = Color(0xFF7EC8A0),
+                modifier = Modifier.size(12.dp)
+            )
+            Text(
+                text = "AI Translating",
+                style = ArflixTypography.caption,
+                color = Color.White.copy(alpha = 0.85f)
+            )
+        }
+    }
+
+    // AI translation API error toast
+    uiState.aiErrorToast?.let { msg ->
+        Toast(
+            message = msg,
+            type = ToastType.ERROR,
+            isVisible = true,
+            durationMs = 5000,
+            onDismiss = onDismissAiError
+        )
+    }
+}
+
+@Composable
+private fun BoxScope.PlayerVolumeAspectSkipErrorOverlays(
+    showVolumeIndicator: Boolean,
+    isMuted: Boolean,
+    currentVolume: Int,
+    maxVolume: Int,
+    playerAccent: Color,
+    showAspectIndicator: Boolean,
+    aspectModeLabel: String,
+    showSkipOverlay: Boolean,
+    skipAmount: Int,
+    duration: Long,
+    skipPreviewPosition: Long,
+    currentPosition: Long,
+    error: String?,
+    isSetupError: Boolean,
+    errorModalFocusIndex: Int,
+    onRetry: () -> Unit,
+    onBack: () -> Unit
+) {
+    // Volume indicator
+    AnimatedVisibility(
+        visible = showVolumeIndicator,
+        enter = fadeIn(androidx.compose.animation.core.tween(150)),
+        exit = fadeOut(androidx.compose.animation.core.tween(200)),
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .padding(end = 48.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                .padding(16.dp)
+        ) {
+            Icon(
+                imageVector = when {
+                    isMuted || currentVolume == 0 -> Icons.Default.VolumeMute
+                    currentVolume < maxVolume / 2 -> Icons.Default.VolumeDown
+                    else -> Icons.Default.VolumeUp
+                },
+                contentDescription = "Volume",
+                tint = Color.White,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.9f)),
-                contentAlignment = Alignment.Center
+                    .width(8.dp)
+                    .height(100.dp)
+                    .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(4.dp))
             ) {
-                Column(
+                Box(
                     modifier = Modifier
-                        .width(480.dp)
-                        .background(Color(0xFF1A1A1A), RoundedCornerShape(16.dp))
-                        .border(1.dp, accentColor.copy(alpha = 0.3f), RoundedCornerShape(16.dp))
-                        .padding(32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .fillMaxWidth()
+                        .fillMaxSize((currentVolume.toFloat() / maxVolume).coerceIn(0f, 1f))
+                        .background(playerAccent, RoundedCornerShape(4.dp))
+                        .align(Alignment.BottomCenter)
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = if (isMuted) "Muted" else "${currentVolume * 100 / maxVolume}%",
+                style = ArflixTypography.caption,
+                color = Color.White
+            )
+        }
+    }
+
+    // Aspect ratio indicator - brief center popup
+    AnimatedVisibility(
+        visible = showAspectIndicator,
+        enter = fadeIn(androidx.compose.animation.core.tween(150)),
+        exit = fadeOut(androidx.compose.animation.core.tween(200)),
+        modifier = Modifier.align(Alignment.Center)
+    ) {
+        Box(
+            modifier = Modifier
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 24.dp, vertical = 14.dp)
+        ) {
+            Text(
+                text = aspectModeLabel,
+                style = ArflixTypography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Medium),
+                color = Color.White
+            )
+        }
+    }
+
+    // Skip overlay — floats near the bottom while the user spams ±10s.
+    AnimatedVisibility(
+        visible = showSkipOverlay,
+        enter = fadeIn(androidx.compose.animation.core.tween(150)),
+        exit = fadeOut(androidx.compose.animation.core.tween(200)),
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = 48.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth(0.72f)
+                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+        ) {
+            Text(
+                text = if (skipAmount >= 0) "+${skipAmount}s" else "${skipAmount}s",
+                style = ArflixTypography.sectionTitle.copy(
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    shadow = Shadow(
+                        color = Color.Black,
+                        offset = Offset(2f, 2f),
+                        blurRadius = 8f
+                    )
+                ),
+                color = Color.White
+            )
+
+            if (duration > 0L) {
+                val previewPosition = skipPreviewPosition
+                    .takeIf { it > 0L }
+                    ?: currentPosition
+                val previewProgress = (previewPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
+                    Text(
+                        text = formatTime(previewPosition),
+                        style = ArflixTypography.caption.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = Color.White,
+                    )
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
-                            .background(accentColor.copy(alpha = 0.15f), CircleShape),
-                        contentAlignment = Alignment.Center
+                            .weight(1f)
+                            .height(5.dp)
+                            .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(3.dp))
                     ) {
-                        Icon(
-                            imageVector = if (isSetup) Icons.Default.Settings else Icons.Default.ErrorOutline,
-                            contentDescription = if (isSetup) "Setup" else "Error",
-                            tint = accentColor,
-                            modifier = Modifier.size(40.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(previewProgress)
+                                .height(5.dp)
+                                .background(Color.White, RoundedCornerShape(3.dp))
                         )
                     }
-
-                    Spacer(modifier = Modifier.height(24.dp))
-
                     Text(
-                        text = if (isSetup) "Addon Setup Required" else "Playback Error",
-                        style = ArflixTypography.sectionTitle,
-                        color = TextPrimary
+                        text = formatTime(duration),
+                        style = ArflixTypography.caption.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = Color.White.copy(alpha = 0.75f),
                     )
+                }
+            }
+        }
+    }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+    // Error modal — friendly setup guide for no-addons, red error for actual playback failures
+    AnimatedVisibility(
+        visible = error != null,
+        enter = fadeIn(androidx.compose.animation.core.tween(150)),
+        exit = fadeOut(androidx.compose.animation.core.tween(200))
+    ) {
+        val isSetup = isSetupError
+        val accentColor = if (isSetup) Color(0xFF3B82F6) else Color(0xFFEF4444)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.9f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(480.dp)
+                    .background(Color(0xFF1A1A1A), RoundedCornerShape(16.dp))
+                    .border(1.dp, accentColor.copy(alpha = 0.3f), RoundedCornerShape(16.dp))
+                    .padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .background(accentColor.copy(alpha = 0.15f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isSetup) Icons.Default.Settings else Icons.Default.ErrorOutline,
+                        contentDescription = if (isSetup) "Setup" else "Error",
+                        tint = accentColor,
+                        modifier = Modifier.size(40.dp)
+                    )
+                }
 
+                Spacer(modifier = Modifier.height(24.dp))
+
+                Text(
+                    text = if (isSetup) "Addon Setup Required" else "Playback Error",
+                    style = ArflixTypography.sectionTitle,
+                    color = TextPrimary
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = error ?: "An unknown error occurred",
+                    style = ArflixTypography.body,
+                    color = TextSecondary,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (isSetup) {
+                    Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = uiState.error ?: "An unknown error occurred",
-                        style = ArflixTypography.body,
-                        color = TextSecondary,
+                        text = stringResource(R.string.no_results),
+                        style = ArflixTypography.caption,
+                        color = TextSecondary.copy(alpha = 0.7f),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
 
-                    if (isSetup) {
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = stringResource(R.string.no_results),
-                            style = ArflixTypography.caption,
-                            color = TextSecondary.copy(alpha = 0.7f),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                Spacer(modifier = Modifier.height(32.dp))
 
-                    Spacer(modifier = Modifier.height(32.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        if (!isSetup) {
-                            ErrorButton(
-                                text = stringResource(R.string.retry).uppercase(),
-                                icon = Icons.Default.Refresh,
-                                isFocused = errorModalFocusIndex == 0,
-                                isPrimary = true,
-                                onClick = { viewModel.retry() }
-                            )
-                        }
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (!isSetup) {
                         ErrorButton(
-                            text = stringResource(R.string.back).uppercase(),
-                            isFocused = if (isSetup) errorModalFocusIndex == 0 else errorModalFocusIndex == 1,
-                            isPrimary = isSetup,
-                            onClick = onBack
+                            text = stringResource(R.string.retry).uppercase(),
+                            icon = Icons.Default.Refresh,
+                            isFocused = errorModalFocusIndex == 0,
+                            isPrimary = true,
+                            onClick = onRetry
                         )
                     }
+                    ErrorButton(
+                        text = stringResource(R.string.back).uppercase(),
+                        isFocused = if (isSetup) errorModalFocusIndex == 0 else errorModalFocusIndex == 1,
+                        isPrimary = isSetup,
+                        onClick = onBack
+                    )
                 }
             }
         }

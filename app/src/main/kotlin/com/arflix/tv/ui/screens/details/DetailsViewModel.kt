@@ -73,6 +73,7 @@ data class DetailsUiState(
     val isLoadingStreams: Boolean = false,
     val completedAddons: Int = 0,
     val totalAddons: Int = 0,
+    val addonStatuses: List<com.arflix.tv.data.repository.AddonLoadStatus> = emptyList(),
     val isLoadingSubtitles: Boolean = false,
     val hasStreamingAddons: Boolean = true,
     val addonOrderedIds: List<String> = emptyList(),
@@ -1770,13 +1771,22 @@ class DetailsViewModel @Inject constructor(
                 else -> null
             }
 
-            val orderedAddonIds = streamRepository.installedAddons.first()
+            val enabledStreamAddons = streamRepository.installedAddons.first()
                 .filter { it.isEnabled && it.type != com.arflix.tv.data.model.AddonType.SUBTITLE }
-                .map { it.id }
+            val orderedAddonIds = enabledStreamAddons.map { it.id }
+            val initialStatuses = enabledStreamAddons.map { addon ->
+                com.arflix.tv.data.repository.AddonLoadStatus(
+                    addonId = addon.id,
+                    addonName = addon.name,
+                    isLoading = true,
+                    streamCount = 0
+                )
+            }
             _uiState.value = _uiState.value.copy(
                 isLoadingStreams = true,
                 completedAddons = 0,
-                totalAddons = 0,
+                totalAddons = enabledStreamAddons.size,
+                addonStatuses = initialStatuses,
                 streams = emptyList(),
                 subtitles = emptyList(),
                 openSubtitles = emptyList(),
@@ -1905,6 +1915,7 @@ class DetailsViewModel @Inject constructor(
                                 (!progressive.isFinal || hasHomeServerConnections || supplementalSourcesStillLoading),
                             completedAddons = progressive.completedAddons,
                             totalAddons = progressive.totalAddons,
+                            addonStatuses = progressive.addonStatuses,
                             streams = mergedStreams,
                             subtitles = progressive.subtitles,
                             hasStreamingAddons = addonCount > 0 || hasHomeServerConnections
@@ -1961,6 +1972,7 @@ class DetailsViewModel @Inject constructor(
                                 (!progressive.isFinal || hasHomeServerConnections || supplementalSourcesStillLoading),
                             completedAddons = progressive.completedAddons,
                             totalAddons = progressive.totalAddons,
+                            addonStatuses = progressive.addonStatuses,
                             streams = mergedStreams,
                             subtitles = progressive.subtitles,
                             hasStreamingAddons = addonCount > 0 || hasHomeServerConnections

@@ -192,6 +192,55 @@ private fun BestForDeviceCard(
     }
 }
 
+@Composable
+private fun BestForDevicePendingCard(
+    completedAddons: Int,
+    totalAddons: Int,
+    isCompact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val label = if (totalAddons > 0) {
+        "Finding best stream ($completedAddons/$totalAddons addons)…"
+    } else {
+        "Finding best stream…"
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = if (isCompact) 10.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (isCompact) 34.dp else 38.dp)
+                .background(Color.White.copy(alpha = 0.12f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            androidx.compose.material3.CircularProgressIndicator(
+                color = AccentGold,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(if (isCompact) 16.dp else 18.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = ArflixTypography.body.copy(
+                    fontSize = if (isCompact) 13.sp else 14.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 // Modern glassy colors
 private val GlassWhite = Color.White.copy(alpha = 0.08f)
 private val GlassBorder = Color.White.copy(alpha = 0.12f)
@@ -217,23 +266,30 @@ fun StreamSelector(
     addonOrderedIds: List<String> = emptyList(),
     completedAddons: Int = 0,
     totalAddons: Int = 0,
+    addonStatuses: List<com.arflix.tv.data.repository.AddonLoadStatus> = emptyList(),
     isEpisode: Boolean = false,
     maxQualityCap: String = "Any",
     onFocusedStream: (StreamSource) -> Unit = {},
     onSelect: (StreamSource) -> Unit = {},
+    onSelectBest: ((StreamSource) -> Unit)? = null,
     onClose: () -> Unit = {}
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val deviceProfile = remember(isVisible, context) {
         DeviceCapabilityProfiler.profile(context)
     }
-    val bestForDevice = remember(streams, isEpisode, maxQualityCap, deviceProfile) {
-        SmartStreamScorer.pickBest(
-            streams = streams,
-            device = deviceProfile,
-            isEpisode = isEpisode,
-            maxQualityCap = maxQualityCap
-        )
+    val allAddonsFinished = !isLoading && (totalAddons <= 0 || completedAddons >= totalAddons)
+    val bestForDevice = remember(streams, isEpisode, maxQualityCap, deviceProfile, allAddonsFinished) {
+        if (!allAddonsFinished || streams.isEmpty()) {
+            null
+        } else {
+            SmartStreamScorer.pickBest(
+                streams = streams,
+                device = deviceProfile,
+                isEpisode = isEpisode,
+                maxQualityCap = maxQualityCap
+            )
+        }
     }
     var focusedIndex by remember { mutableIntStateOf(0) }
     var focusedTabIndex by remember { mutableIntStateOf(0) }
@@ -266,11 +322,30 @@ fun StreamSelector(
         }
     }
 
-    data class AddonTab(val id: String, val label: String)
+    // Move focus to the "Play best for this device" card once all addons finish if user is at top
+    LaunchedEffect(isVisible, bestForDevice != null) {
+        if (isVisible && bestForDevice != null && focusZone == "streams" && focusedIndex == 0) {
+            focusedIndex = -1
+        }
+    }
 
-    // Build addon tabs using addonId so multiple instances of the same addon are shown separately.
-    val addonTabs = remember(streams, addonOrderedIds) {
+    data class AddonTab(
+        val id: String,
+        val label: String,
+        val isLoading: Boolean = false,
+        val streamCount: Int? = null
+    )
+
+    // Build addon tabs including ALL enabled addons (even while loading or returning 0 streams),
+    // plus any supplemental sources (e.g. IPTV VOD / Home Server) that produced streams.
+    val addonTabs = remember(streams, addonOrderedIds, addonStatuses) {
         val baseNameById = LinkedHashMap<String, String>()
+        val statusById = LinkedHashMap<String, com.arflix.tv.data.repository.AddonLoadStatus>()
+        addonStatuses.forEach { st ->
+            val baseName = st.addonName.split(" - ").firstOrNull()?.trim().orEmpty().ifBlank { st.addonId }
+            baseNameById.putIfAbsent(st.addonId, baseName)
+            statusById[st.addonId] = st
+        }
         streams.forEach { stream ->
             val baseName = stream.addonName.split(" - ").firstOrNull()?.trim() ?: stream.addonName
             val addonId = sourceTabId(stream)
@@ -284,7 +359,14 @@ fun StreamSelector(
             } else {
                 baseName
             }
-            AddonTab(id, label)
+            val st = statusById[id]
+            val count = st?.streamCount ?: streams.count { sourceTabId(it) == id }
+            AddonTab(
+                id = id,
+                label = label,
+                isLoading = st?.isLoading ?: false,
+                streamCount = count
+            )
         }.let { tabs ->
             if (addonOrderedIds.isEmpty()) tabs
             else tabs.sortedBy { tab ->
@@ -294,10 +376,17 @@ fun StreamSelector(
         }
     }
 
-    // Tab labels: "All sources" + addon labels
-    val tabLabels = remember(addonTabs) {
-        listOf("All sources") + addonTabs.map { it.label }
+    val allSourcesTab = remember(streams.size, allAddonsFinished) {
+        AddonTab(
+            id = "__all__",
+            label = "All sources",
+            isLoading = !allAddonsFinished && streams.isEmpty(),
+            streamCount = streams.size
+        )
     }
+    val allTabs = remember(allSourcesTab, addonTabs) { listOf(allSourcesTab) + addonTabs }
+    // Tab labels: "All sources" + addon labels
+    val tabLabels = remember(allTabs) { allTabs.map { it.label } }
 
     val presentations = remember(streams) { streams.map(::presentSource) }
 
@@ -443,7 +532,7 @@ fun StreamSelector(
                                     focusZone = "streams"
                                     focusedIndex = if (bestForDevice != null) -1 else 0
                                 } else if (focusedIndex == -1 && bestForDevice != null) {
-                                    onSelect(bestForDevice.stream)
+                                    (onSelectBest ?: onSelect)(bestForDevice.stream)
                                 } else {
                                     flatStreams.getOrNull(focusedIndex)?.let { stream ->
                                         onSelect(stream)
@@ -533,8 +622,8 @@ fun StreamSelector(
                             }
                         }
 
-                        // Addon Filter Tabs
-                        if (tabLabels.size > 1) {
+                        // Addon Filter Tabs (always show all addons with loading/count status)
+                        if (allTabs.size > 1) {
                             Spacer(modifier = Modifier.height(20.dp))
                             Text(
                                 text = stringResource(R.string.sources).uppercase(),
@@ -546,11 +635,13 @@ fun StreamSelector(
                                 modifier = Modifier.padding(bottom = 8.dp)
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                tabLabels.forEachIndexed { index, label ->
+                                allTabs.forEachIndexed { index, tab ->
                                     FilterTab(
-                                        text = label,
+                                        text = tab.label,
                                         isSelected = index == selectedTabIndex,
                                         isFocused = focusZone == "tabs" && index == focusedTabIndex,
+                                        isLoading = tab.isLoading,
+                                        streamCount = tab.streamCount,
                                         onClick = {
                                             selectedTabIndex = index
                                             focusedIndex = 0
@@ -580,13 +671,20 @@ fun StreamSelector(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
                     )
 
-                    // "Play best for this device" shortcut card
+                    // "Play best for this device" shortcut card (wait for all addons before populating)
                     if (bestForDevice != null) {
                         BestForDeviceCard(
                             pick = bestForDevice,
                             isFocused = focusZone == "streams" && focusedIndex == -1,
                             isCompact = false,
-                            onClick = { onSelect(bestForDevice.stream) },
+                            onClick = { (onSelectBest ?: onSelect)(bestForDevice.stream) },
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                        )
+                    } else if (!allAddonsFinished && streams.isNotEmpty()) {
+                        BestForDevicePendingCard(
+                            completedAddons = completedAddons,
+                            totalAddons = totalAddons,
+                            isCompact = false,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                         )
                     }
@@ -729,8 +827,8 @@ fun StreamSelector(
                         }
                     }
 
-                    // Horizontal scrollable tab row for addon filters
-                    if (tabLabels.size > 1) {
+                    // Horizontal scrollable tab row for addon filters (shows all addons + loading/count status)
+                    if (allTabs.size > 1) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -738,9 +836,11 @@ fun StreamSelector(
                                 .padding(vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            tabLabels.forEachIndexed { index, label ->
+                            allTabs.forEachIndexed { index, tab ->
                                 val isSelected = index == selectedTabIndex
-                                Box(
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(
@@ -755,10 +855,10 @@ fun StreamSelector(
                                             selectedTabIndex = index
                                             focusedIndex = 0
                                         }
-                                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
                                     Text(
-                                        text = label,
+                                        text = tab.label,
                                         style = ArflixTypography.caption.copy(
                                             fontSize = 12.sp,
                                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
@@ -766,18 +866,45 @@ fun StreamSelector(
                                         color = if (isSelected) Pink else TextSecondary,
                                         maxLines = 1
                                     )
+                                    if (tab.isLoading) {
+                                        androidx.compose.material3.CircularProgressIndicator(
+                                            color = if (isSelected) Pink else TextSecondary,
+                                            strokeWidth = 1.5.dp,
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                    } else if (tab.streamCount != null) {
+                                        Text(
+                                            text = tab.streamCount.toString(),
+                                            style = ArflixTypography.caption.copy(
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = if (tab.streamCount > 0) {
+                                                if (isSelected) Pink else TextPrimary.copy(alpha = 0.85f)
+                                            } else {
+                                                TextSecondary.copy(alpha = 0.5f)
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // "Play best for this device" shortcut card (Mobile)
+                    // "Play best for this device" shortcut card (Mobile; wait for all addons before populating)
                     if (bestForDevice != null) {
                         BestForDeviceCard(
                             pick = bestForDevice,
                             isFocused = false,
                             isCompact = true,
-                            onClick = { onSelect(bestForDevice.stream) },
+                            onClick = { (onSelectBest ?: onSelect)(bestForDevice.stream) },
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    } else if (!allAddonsFinished && streams.isNotEmpty()) {
+                        BestForDevicePendingCard(
+                            completedAddons = completedAddons,
+                            totalAddons = totalAddons,
+                            isCompact = true,
                             modifier = Modifier.padding(bottom = 8.dp)
                         )
                     }
@@ -1432,9 +1559,13 @@ private fun FilterTab(
     text: String,
     isSelected: Boolean,
     isFocused: Boolean,
+    isLoading: Boolean = false,
+    streamCount: Int? = null,
     onClick: () -> Unit
 ) {
-    Box(
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() }
@@ -1460,8 +1591,48 @@ private fun FilterTab(
             ),
             color = if (isFocused) Color.Black else Color.White,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
+        Spacer(modifier = Modifier.width(8.dp))
+        when {
+            isLoading -> {
+                androidx.compose.material3.CircularProgressIndicator(
+                    color = if (isFocused) Color.Black else AccentGold,
+                    strokeWidth = 1.8.dp,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            streamCount != null -> {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            when {
+                                isFocused -> Color.Black.copy(alpha = 0.12f)
+                                streamCount > 0 -> Color.White.copy(alpha = 0.14f)
+                                else -> Color.White.copy(alpha = 0.06f)
+                            }
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = streamCount.toString(),
+                        style = ArflixTypography.caption.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = when {
+                            isFocused -> Color.Black
+                            streamCount > 0 -> Color.White.copy(alpha = 0.9f)
+                            else -> TextSecondary.copy(alpha = 0.55f)
+                        },
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 

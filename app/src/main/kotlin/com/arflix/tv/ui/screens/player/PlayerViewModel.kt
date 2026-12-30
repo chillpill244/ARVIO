@@ -136,6 +136,9 @@ data class PlayerUiState(
     // True while source discovery can still add playback alternatives. This
     // remains true after autoplay selects the first stream.
     val sourceSearchActive: Boolean = false,
+    val completedAddons: Int = 0,
+    val totalAddons: Int = 0,
+    val addonStatuses: List<com.arflix.tv.data.repository.AddonLoadStatus> = emptyList(),
     // True while AI subtitle translation is active for this playback session
     val isAiTranslating: Boolean = false,
     // True when AI translation is available (settings enabled + source track exists), even if not currently active
@@ -465,9 +468,17 @@ class PlayerViewModel @Inject constructor(
             translationManager.isEnabled = false
             translationManager.reset()
 
-            val orderedAddonIds = streamRepository.installedAddons.first()
+            val enabledStreamAddons = streamRepository.installedAddons.first()
                 .filter { it.isEnabled && it.type != com.arflix.tv.data.model.AddonType.SUBTITLE }
-                .map { it.id }
+            val orderedAddonIds = enabledStreamAddons.map { it.id }
+            val initialStatuses = enabledStreamAddons.map { addon ->
+                com.arflix.tv.data.repository.AddonLoadStatus(
+                    addonId = addon.id,
+                    addonName = addon.name,
+                    isLoading = true,
+                    streamCount = 0
+                )
+            }
 
             _uiState.value = PlayerUiState(
                 isLoading = true,
@@ -490,6 +501,8 @@ class PlayerViewModel @Inject constructor(
                 showLoadingStats = showLoadingStats,
                 volumeBoostDb = volumeBoostDb,
                 addonOrderedIds = orderedAddonIds,
+                addonStatuses = initialStatuses,
+                totalAddons = enabledStreamAddons.size,
                 // Naive guess until resolveNextEpisodeTarget refines it from TMDB data.
                 nextEpisodeTarget = if (mediaType == MediaType.TV && seasonNumber != null && episodeNumber != null) {
                     NextEpisodeTarget(seasonNumber, episodeNumber + 1)
@@ -950,6 +963,9 @@ class PlayerViewModel @Inject constructor(
                         isLoadingStreams = mergedStreams.isEmpty() &&
                             (!progressive.isFinal || hasHomeServerConnections || supplementalSourcesStillLoading),
                         sourceSearchActive = !progressive.isFinal || supplementalSourcesStillLoading,
+                        completedAddons = completed,
+                        totalAddons = total,
+                        addonStatuses = progressive.addonStatuses,
                         streams = mergedStreams,
                         subtitles = filteredSubtitles,
                         error = errorMessage,
@@ -971,52 +987,12 @@ class PlayerViewModel @Inject constructor(
                     val homeServerReadyForAutoplay = !hasHomeServerConnections ||
                         hasHomeServerStream ||
                         elapsedMs >= HOME_SERVER_AUTOPLAY_WAIT_MS
-                    val hasCachedReadyStream = mergedStreams.any { stream ->
-                        stream.behaviorHints?.cached == true &&
-                            stream.behaviorHints.notWebReady != true &&
-                            !stream.url.isNullOrBlank()
-                    }
-                    if (!autoplaySelected && mergedStreams.isNotEmpty() && autoplayDeferredJob == null) {
-                        autoplayDeferredJob = launch {
-                            delay(AUTOPLAY_QUALITY_WINDOW_MS)
-                            if (!autoplaySelected) {
-                                var snapshot = lastMergedStreams.ifEmpty { mergedStreams }
-                                if (hasHomeServerConnections &&
-                                    snapshot.none { it.addonId == HomeServerRepository.ADDON_ID }
-                                ) {
-                                    val remainingMs = HOME_SERVER_AUTOPLAY_WAIT_MS - (System.currentTimeMillis() - collectionStartMs)
-                                    if (remainingMs > 0L) delay(remainingMs)
-                                    snapshot = sortStreamsByQualityAndSize(
-                                        (_uiState.value.streams + snapshot)
-                                            .distinctBy { "${it.url?.trim().orEmpty()}|${it.source}" },
-                                        preferredLanguage
-                                    )
-                                }
-                                if (snapshot.isNotEmpty()) {
-                                    autoplaySelected = true
-                                    Log.i(
-                                        TAG,
-                                        "Autoplay selecting after quality window streams=${snapshot.size} elapsedMs=${System.currentTimeMillis() - collectionStartMs}"
-                                    )
-                                    playbackDiag(
-                                        "autoplayDeferred streams=${snapshot.size} " +
-                                            "top=${snapshot.take(5).joinToString(" | ") { streamDiag(it) }}"
-                                    )
-                                    autoplaySelectBest(snapshot, preferredLanguage)
-                                }
-                            }
-                        }
-                    }
-                    val topStream = mergedStreams.firstOrNull()
-                    val hasRequestedPreferredStream = hasRequestedPreferredStream(mergedStreams)
-                    val shouldSelectNow = !autoplaySelected && mergedStreams.isNotEmpty() && homeServerReadyForAutoplay && (
-                        cacheHit ||
-                            progressive.isFinal ||
-                            hasCachedReadyStream ||
-                            hasRequestedPreferredStream ||
-                            isExcellentAutoplayCandidate(topStream) ||
-                            elapsedMs >= AUTOPLAY_MAX_WINDOW_MS
-                        )
+                    // Wait for all addons to finish (progressive.isFinal) before picking the best
+                    // stream so slower addons still get scored alongside faster ones.
+                    val shouldSelectNow = !autoplaySelected &&
+                        mergedStreams.isNotEmpty() &&
+                        progressive.isFinal &&
+                        homeServerReadyForAutoplay
 
                     if (shouldSelectNow) {
                         autoplaySelected = true
@@ -1024,11 +1000,11 @@ class PlayerViewModel @Inject constructor(
                         autoplayDeferredJob = null
                         Log.i(
                             TAG,
-                            "Autoplay selecting streams=${mergedStreams.size} completed=$completed/$total final=${progressive.isFinal} cached=$hasCachedReadyStream preferred=$hasRequestedPreferredStream elapsedMs=$elapsedMs top=${topStream?.quality}/${topStream?.size}"
+                            "Autoplay selecting streams=${mergedStreams.size} completed=$completed/$total final=${progressive.isFinal} elapsedMs=$elapsedMs top=${mergedStreams.firstOrNull()?.quality}/${mergedStreams.firstOrNull()?.size}"
                         )
                         playbackDiag(
-                            "autoplayNow streams=${mergedStreams.size} completed=$completed/$total final=${progressive.isFinal} " +
-                                "cached=$hasCachedReadyStream preferred=$hasRequestedPreferredStream top=${mergedStreams.take(5).joinToString(" | ") { streamDiag(it) }}"
+                            "autoplayFinal streams=${mergedStreams.size} completed=$completed/$total " +
+                                "top=${mergedStreams.take(5).joinToString(" | ") { streamDiag(it) }}"
                         )
                         autoplaySelectBest(mergedStreams, preferredLanguage)
                     }
@@ -1803,6 +1779,21 @@ class PlayerViewModel @Inject constructor(
         )
         if (polishAudio.any { lowerText.contains(it) }) out.add("pl")
         return out
+    }
+
+    fun rankStreamsForAutoFailover(streams: List<StreamSource>): List<StreamSource> {
+        if (streams.isEmpty()) return emptyList()
+        val device = DeviceCapabilityProfiler.profile(context)
+        val isEpisode = currentMediaType == MediaType.TV
+        return SmartStreamScorer.rank(
+            streams = streams,
+            device = device,
+            isEpisode = isEpisode,
+            maxQualityCap = currentAutoPlayMaxQuality,
+            preferredBingeGroup = currentPreferredBingeGroup,
+            hostHealthPenalty = { streamRepository.getPlaybackHostHealthPenalty(it) },
+            addonHealthBias = { streamRepository.getAddonHealthBias(it) }
+        ).map { it.stream }
     }
 
     private fun autoplaySelectBest(streams: List<StreamSource>, preferredLanguage: String) {

@@ -1595,7 +1595,24 @@ class StreamRepository @Inject constructor(
                     val cached = streamResultCache[cacheKey]
                     if (cached != null) {
                         if (isStreamCacheFresh(cached)) {
-                            trySend(ProgressiveStreamResult(cached.result.streams, cached.result.subtitles, 1, 1, true))
+                            val cachedStatuses = streamAddons.map { addon ->
+                                AddonLoadStatus(
+                                    addonId = addon.id,
+                                    addonName = addon.name,
+                                    isLoading = false,
+                                    streamCount = cached.result.streams.count { it.addonId == addon.id }
+                                )
+                            }
+                            trySend(
+                                ProgressiveStreamResult(
+                                    cached.result.streams,
+                                    cached.result.subtitles,
+                                    streamAddons.size,
+                                    streamAddons.size,
+                                    true,
+                                    addonStatuses = cachedStatuses
+                                )
+                            )
                             close()
                             return@launch
                         }
@@ -1648,6 +1665,27 @@ class StreamRepository @Inject constructor(
             val aggregatedStreams = mutableListOf<StreamSource>()
             var completed = 0
             val totalAddons = prioritizedAddons.size
+            val statusByAddonId = LinkedHashMap<String, AddonLoadStatus>(totalAddons)
+            prioritizedAddons.forEach { addon ->
+                statusByAddonId[addon.id] = AddonLoadStatus(
+                    addonId = addon.id,
+                    addonName = addon.name,
+                    isLoading = true,
+                    streamCount = 0
+                )
+            }
+            val finishedAddonIds = mutableSetOf<String>()
+            // Emit initial loading snapshot immediately so UI shows all addons spinning.
+            trySend(
+                ProgressiveStreamResult(
+                    streams = emptyList(),
+                    subtitles = emptyList(),
+                    completedAddons = 0,
+                    totalAddons = totalAddons,
+                    isFinal = false,
+                    addonStatuses = statusByAddonId.values.toList()
+                )
+            )
             prioritizedAddons.forEach { addon ->
                 launch {
                     val addonStreams = try {
@@ -1667,6 +1705,7 @@ class StreamRepository @Inject constructor(
                     mutex.withLock {
                         aggregatedStreams.addAll(addonStreams)
                         completed += 1
+                        finishedAddonIds.add(addon.id)
                         val deduped = aggregatedStreams
                             .filter { stream ->
                                 val u = stream.url?.trim().orEmpty()
@@ -1674,6 +1713,14 @@ class StreamRepository @Inject constructor(
                             }
                             .distinctBy { "${it.url?.trim().orEmpty()}|${it.source}" }
                         val filtered = applyQualityRegexFilters(deduped)
+                        prioritizedAddons.forEach { a ->
+                            statusByAddonId[a.id] = AddonLoadStatus(
+                                addonId = a.id,
+                                addonName = a.name,
+                                isLoading = a.id !in finishedAddonIds,
+                                streamCount = filtered.count { it.addonId == a.id }
+                            )
+                        }
                         if (completed == totalAddons) {
                             val finalResult = StreamResult(filtered, emptyList())
                             synchronized(streamResultCache) {
@@ -1692,7 +1739,8 @@ class StreamRepository @Inject constructor(
                             emptyList(),
                             completed,
                             totalAddons,
-                            completed == totalAddons
+                            completed == totalAddons,
+                            addonStatuses = statusByAddonId.values.toList()
                         )
                         trySend(progressiveResult)
                         if (progressiveResult.isFinal) close()
@@ -1964,7 +2012,24 @@ class StreamRepository @Inject constructor(
                     val cached = streamResultCache[cacheKey]
                     if (cached != null) {
                         if (isStreamCacheFresh(cached)) {
-                            trySend(ProgressiveStreamResult(cached.result.streams, cached.result.subtitles, 1, 1, true))
+                            val cachedStatuses = streamAddons.map { addon ->
+                                AddonLoadStatus(
+                                    addonId = addon.id,
+                                    addonName = addon.name,
+                                    isLoading = false,
+                                    streamCount = cached.result.streams.count { it.addonId == addon.id }
+                                )
+                            }
+                            trySend(
+                                ProgressiveStreamResult(
+                                    cached.result.streams,
+                                    cached.result.subtitles,
+                                    streamAddons.size,
+                                    streamAddons.size,
+                                    true,
+                                    addonStatuses = cachedStatuses
+                                )
+                            )
                             close()
                             return@launch
                         }
@@ -2017,6 +2082,27 @@ class StreamRepository @Inject constructor(
             val aggregatedStreams = mutableListOf<StreamSource>()
             var completed = 0
             val totalAddons = prioritizedAddons.size
+            val statusByAddonId = LinkedHashMap<String, AddonLoadStatus>(totalAddons)
+            prioritizedAddons.forEach { addon ->
+                statusByAddonId[addon.id] = AddonLoadStatus(
+                    addonId = addon.id,
+                    addonName = addon.name,
+                    isLoading = true,
+                    streamCount = 0
+                )
+            }
+            val finishedAddonIds = mutableSetOf<String>()
+            // Emit initial loading snapshot immediately so UI shows all addons spinning.
+            trySend(
+                ProgressiveStreamResult(
+                    streams = emptyList(),
+                    subtitles = emptyList(),
+                    completedAddons = 0,
+                    totalAddons = totalAddons,
+                    isFinal = false,
+                    addonStatuses = statusByAddonId.values.toList()
+                )
+            )
             prioritizedAddons.forEach { addon ->
                 launch {
                     val addonStreams = try {
@@ -2049,6 +2135,7 @@ class StreamRepository @Inject constructor(
                     mutex.withLock {
                         aggregatedStreams.addAll(addonStreams)
                         completed += 1
+                        finishedAddonIds.add(addon.id)
                         val deduped = aggregatedStreams
                             .filter { stream ->
                                 val u = stream.url?.trim().orEmpty()
@@ -2056,6 +2143,14 @@ class StreamRepository @Inject constructor(
                             }
                             .distinctBy { "${it.url?.trim().orEmpty()}|${it.source}" }
                         val filtered = applyQualityRegexFilters(deduped)
+                        prioritizedAddons.forEach { a ->
+                            statusByAddonId[a.id] = AddonLoadStatus(
+                                addonId = a.id,
+                                addonName = a.name,
+                                isLoading = a.id !in finishedAddonIds,
+                                streamCount = filtered.count { it.addonId == a.id }
+                            )
+                        }
                         if (completed == totalAddons) {
                             val finalResult = StreamResult(filtered, emptyList())
                             synchronized(streamResultCache) {
@@ -2074,7 +2169,8 @@ class StreamRepository @Inject constructor(
                             emptyList(),
                             completed,
                             totalAddons,
-                            completed == totalAddons
+                            completed == totalAddons,
+                            addonStatuses = statusByAddonId.values.toList()
                         )
                         trySend(progressiveResult)
                         if (progressiveResult.isFinal) close()
@@ -3329,10 +3425,18 @@ data class StreamResult(
     val subtitles: List<Subtitle>
 )
 
+data class AddonLoadStatus(
+    val addonId: String,
+    val addonName: String,
+    val isLoading: Boolean,
+    val streamCount: Int
+)
+
 data class ProgressiveStreamResult(
     val streams: List<StreamSource>,
     val subtitles: List<Subtitle> = emptyList(),
     val completedAddons: Int,
     val totalAddons: Int,
-    val isFinal: Boolean
+    val isFinal: Boolean,
+    val addonStatuses: List<AddonLoadStatus> = emptyList()
 )
