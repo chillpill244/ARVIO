@@ -403,7 +403,7 @@ fun PlayerScreen(
     var subtitleTrackIndex by remember { mutableIntStateOf(0) }
     var subtitlePanelFocus by remember { mutableIntStateOf(0) } // 0=lang panel, 1=track panel
     // In-player subtitle settings state (rendered as the "Settings" tab inside the Subs menu)
-    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Delay, 1=Size, 2=Vertical
+    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Delay, 1=Size, 2=Vertical, 3=Auto Sync
     var subtitleSyncOffsetMs by remember { mutableLongStateOf(0L) }
     var subtitleSizePct by remember { mutableIntStateOf(100) }
     var subtitleVerticalPct by remember {
@@ -793,12 +793,46 @@ fun PlayerScreen(
     // ExoPlayer - tuned for both small and very large (70GB+) files.
     // Byte cap is authoritative (prioritize size over time) so high-bitrate streams
     // cannot exhaust memory on TV devices with limited heap (384-512 MB).
-    val aiRenderersFactory = remember {
+    val autoSyncController = remember(context) {
+        com.arflix.tv.ui.screens.player.autosync.AutoSubtitleSyncController(context)
+    }
+    val autoSyncStatus by autoSyncController.status.collectAsStateWithLifecycle()
+    val triggerAutoSync: () -> Unit = {
+        val currentSub = uiState.selectedSubtitle
+        val currentStreamUrl = uiState.selectedStreamUrl.orEmpty()
+        when {
+            autoSyncStatus is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Analyzing ||
+                autoSyncStatus is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Synced -> {
+                autoSyncController.clearAndCancel()
+            }
+            currentSub == null || currentSub.isEmbedded || currentSub.url.isBlank() -> {
+                autoSyncController.startSync(
+                    streamUrl = currentStreamUrl,
+                    subtitleUrl = ""
+                )
+            }
+            else -> {
+                val isAss = currentSub.url.lowercase().let {
+                    it.contains(".ass") || it.contains(".ssa")
+                }
+                autoSyncController.startSync(
+                    streamUrl = currentStreamUrl,
+                    subtitleUrl = currentSub.url,
+                    isAssHint = isAss
+                )
+            }
+        }
+    }
+
+    val aiRenderersFactory = remember(autoSyncController) {
         AiSubtitleRenderersFactory(
             context = context,
             translationManager = viewModel.translationManager,
-            scope = coroutineScope
-        )
+            scope = coroutineScope,
+            pcmConsumer = autoSyncController
+        ).apply {
+            autoOffsetUsProvider = { posUs -> autoSyncController.autoOffsetUsAt(posUs) }
+        }
     }
     val exoPlayer = remember(isConstrainedPlaybackDevice, preferExtensionDecoder) {
         val targetBufferBytes = if (isConstrainedPlaybackDevice) {
@@ -1687,6 +1721,11 @@ fun PlayerScreen(
         }
     }
 
+    // Clear auto-sync when switching to a different subtitle or disabling subtitles
+    LaunchedEffect(uiState.selectedSubtitle?.id, uiState.selectedStreamUrl) {
+        autoSyncController.clearAndCancel()
+    }
+
     // Sync in-player subtitle delay with the renderer factory (microseconds = ms * 1000)
     LaunchedEffect(subtitleSyncOffsetMs) {
         aiRenderersFactory.syncOffsetUs.set(subtitleSyncOffsetMs * 1000L)
@@ -2003,6 +2042,7 @@ fun PlayerScreen(
                     )
                 }
             }
+            runCatching { autoSyncController.release() }
             runCatching { exoPlayer.release() }
             // Restore the system stream volume if the player left it at zero.
             // setStreamVolume(STREAM_MUSIC, 0) silences HDMI ARC, optical, and
@@ -2493,7 +2533,7 @@ fun PlayerScreen(
                                 when {
                                     // From the tab header (-1), Down drops back into the first settings row.
                                     subtitleMenuTab == 1 -> {
-                                        subtitleSettingsRow = (subtitleSettingsRow + 1).coerceIn(0, 2)
+                                        subtitleSettingsRow = (subtitleSettingsRow + 1).coerceIn(0, 3)
                                     }
                                     subtitlePanelFocus == 0 -> {
                                         if (subtitleLangIndex < subtitleGroups.size) subtitleLangIndex++
@@ -2518,7 +2558,10 @@ fun PlayerScreen(
                                     // In the settings rows, Left decreases the focused value.
                                     subtitleMenuTab == 1 -> {
                                         when (subtitleSettingsRow) {
-                                            0 -> subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
+                                            0 -> {
+                                                autoSyncController.clearAndCancel()
+                                                subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
+                                            }
                                             1 -> subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50)
                                             2 -> subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0)
                                         }
@@ -2535,7 +2578,10 @@ fun PlayerScreen(
                                     subtitleMenuTab == 1 && subtitleSettingsRow == -1 -> { /* no-op */ }
                                     subtitleMenuTab == 1 -> {
                                         when (subtitleSettingsRow) {
-                                            0 -> subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
+                                            0 -> {
+                                                autoSyncController.clearAndCancel()
+                                                subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
+                                            }
                                             1 -> subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300)
                                             2 -> subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50)
                                         }
@@ -2558,8 +2604,9 @@ fun PlayerScreen(
                             Key.Enter, Key.DirectionCenter -> {
                                 if (subtitleMenuTab == 1) {
                                     // From the tab header, Enter drops into the first settings row;
-                                    // on a row, settings adjust via left/right so Enter is a no-op.
+                                    // on row 3 (Auto Sync), Enter starts/stops hybrid auto sync.
                                     if (subtitleSettingsRow == -1) subtitleSettingsRow = 0
+                                    else if (subtitleSettingsRow == 3) triggerAutoSync()
                                 } else if (subtitlePanelFocus == 0) {
                                     if (subtitleLangIndex == 0) {
                                         viewModel.disableSubtitles()
@@ -3472,12 +3519,20 @@ fun PlayerScreen(
                     }
                 },
                 onSettingsRowSelect = { subtitleSettingsRow = it },
-                onOffsetDecrease = { subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L) },
-                onOffsetIncrease = { subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L) },
+                onOffsetDecrease = {
+                    autoSyncController.clearAndCancel()
+                    subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
+                },
+                onOffsetIncrease = {
+                    autoSyncController.clearAndCancel()
+                    subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
+                },
                 onSizeDecrease = { subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50) },
                 onSizeIncrease = { subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300) },
                 onVerticalDecrease = { subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0) },
                 onVerticalIncrease = { subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50) },
+                autoSyncStatus = autoSyncStatus,
+                onTriggerAutoSync = triggerAutoSync,
                 onToggleAi = { viewModel.activateAiSubtitle() },
                 onClose = {
                     showSubtitleMenu = false
@@ -4386,6 +4441,8 @@ private fun SubtitleMenu(
     onSizeIncrease: () -> Unit,
     onVerticalDecrease: () -> Unit,
     onVerticalIncrease: () -> Unit,
+    autoSyncStatus: com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus = com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Idle,
+    onTriggerAutoSync: () -> Unit = {},
     onToggleAi: () -> Unit = {},
     onClose: () -> Unit
 ) {
@@ -4584,7 +4641,9 @@ private fun SubtitleMenu(
                             onSizeDecrease = onSizeDecrease,
                             onSizeIncrease = onSizeIncrease,
                             onVerticalDecrease = onVerticalDecrease,
-                            onVerticalIncrease = onVerticalIncrease
+                            onVerticalIncrease = onVerticalIncrease,
+                            autoSyncStatus = autoSyncStatus,
+                            onTriggerAutoSync = onTriggerAutoSync
                         )
                     }
                 }
@@ -4824,7 +4883,9 @@ private fun SubtitleMenu(
                                 onSizeDecrease = onSizeDecrease,
                                 onSizeIncrease = onSizeIncrease,
                                 onVerticalDecrease = onVerticalDecrease,
-                                onVerticalIncrease = onVerticalIncrease
+                                onVerticalIncrease = onVerticalIncrease,
+                                autoSyncStatus = autoSyncStatus,
+                                onTriggerAutoSync = onTriggerAutoSync
                             )
                         }
                     }
@@ -5878,13 +5939,77 @@ private fun SubtitleSettingsContent(
     onVerticalDecrease: () -> Unit,
     onVerticalIncrease: () -> Unit,
     modifier: Modifier = Modifier,
-    layoutAsRow: Boolean = false
+    layoutAsRow: Boolean = false,
+    autoSyncStatus: com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus = com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Idle,
+    onTriggerAutoSync: () -> Unit = {}
 ) {
     val accent = LocalAccentColorOverride.current ?: Color.White
 
     val absMs = if (syncOffsetMs < 0) -syncOffsetMs else syncOffsetMs
     val offsetLabel = if (syncOffsetMs == 0L) "0.0s"
     else "${if (syncOffsetMs > 0) "+" else "-"}${absMs / 1000}.${(absMs % 1000) / 100}s"
+
+    val autoSyncLabel = when (val st = autoSyncStatus) {
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Idle -> "Run"
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Analyzing -> st.stage
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Synced -> {
+            val sign = if (st.offsetMs >= 0) "+" else "-"
+            val a = if (st.offsetMs < 0) -st.offsetMs else st.offsetMs
+            val offsetStr = if (a >= 1000) "$sign${a / 1000}.${(a % 1000) / 100}s" else "$sign${a}ms"
+            val src = if (st.viaEmbedded) "Emb" else "VAD"
+            val drift = if (kotlin.math.abs(st.rateRatio - 1.0) > 1e-4) " · FPS" else ""
+            "$offsetStr · $src$drift"
+        }
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Unavailable -> st.reason
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Failed -> st.reason
+    }
+    val autoSyncActionColor = when (autoSyncStatus) {
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Synced -> Color(0xFF4ADE80)
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Analyzing -> accent
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Failed,
+        is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Unavailable -> Color(0xFFFBBF24)
+        else -> if (selectedRow == 3 && !layoutAsRow) accent else Color.White
+    }
+
+    @Composable
+    fun autoSyncRow() {
+        val showSelection = selectedRow == 3 && !layoutAsRow
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    if (showSelection) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.04f),
+                    RoundedCornerShape(8.dp)
+                )
+                .border(
+                    width = if (showSelection) 1.5.dp else 0.dp,
+                    color = if (showSelection) accent else Color.Transparent,
+                    shape = RoundedCornerShape(8.dp)
+                )
+                .clickable {
+                    onRowSelect(3)
+                    onTriggerAutoSync()
+                }
+                .padding(horizontal = 14.dp, vertical = if (layoutAsRow) 10.dp else 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Auto Sync",
+                color = Color.White,
+                fontSize = if (layoutAsRow) 13.sp else 14.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = autoSyncLabel,
+                color = autoSyncActionColor,
+                fontSize = if (layoutAsRow) 12.sp else 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 
     @Composable
     fun cells(cellModifier: Modifier) {
@@ -5924,21 +6049,29 @@ private fun SubtitleSettingsContent(
     }
 
     if (layoutAsRow) {
-        // Mobile: three settings side by side in a single row.
-        Row(
+        // Mobile: three settings side by side + Auto Sync row underneath.
+        Column(
             modifier = modifier,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            cells(Modifier.weight(1f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                cells(Modifier.weight(1f))
+            }
+            autoSyncRow()
         }
     } else {
-        // TV: three settings stacked as vertical rows.
+        // TV: three settings + Auto Sync stacked as vertical rows.
         Column(
             modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             cells(Modifier.fillMaxWidth())
+            Spacer(modifier = Modifier.height(4.dp))
+            autoSyncRow()
         }
     }
 }

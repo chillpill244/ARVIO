@@ -6,7 +6,10 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.text.TextOutput
+import com.arflix.tv.ui.screens.player.autosync.PlaybackAudioTap
+import com.arflix.tv.ui.screens.player.autosync.PlaybackPcmConsumer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -21,10 +24,23 @@ private object AiSubtitleRegexes {
 class AiSubtitleRenderersFactory(
     context: Context,
     private val translationManager: SubtitleTranslationManager,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val pcmConsumer: PlaybackPcmConsumer? = null
 ) : DefaultRenderersFactory(context) {
 
     val syncOffsetUs = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile var autoOffsetUsProvider: ((positionUs: Long) -> Long)? = null
+
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean
+    ): AudioSink? {
+        val base = super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
+            ?: return null
+        val consumer = pcmConsumer ?: return base
+        return PlaybackAudioTap(base, consumer)
+    }
 
     override fun buildTextRenderers(
         context: Context,
@@ -47,7 +63,8 @@ class AiSubtitleRenderersFactory(
                 baseRenderer = out[index],
                 translationManager = translationManager,
                 translationScope = scope,
-                syncOffsetUs = syncOffsetUs
+                syncOffsetUs = syncOffsetUs,
+                autoOffsetUsProvider = { posUs -> autoOffsetUsProvider?.invoke(posUs) ?: 0L }
             )
             offsetRenderers.add(offsetRenderer)
             out[index] = offsetRenderer
@@ -201,7 +218,8 @@ private class SubtitleOffsetRenderer(
     private val baseRenderer: Renderer,
     private val translationManager: SubtitleTranslationManager,
     private val translationScope: CoroutineScope,
-    private val syncOffsetUs: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L)
+    private val syncOffsetUs: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L),
+    private val autoOffsetUsProvider: ((Long) -> Long)? = null
 ) : Renderer by baseRenderer {
 
     companion object {
@@ -221,7 +239,7 @@ private class SubtitleOffsetRenderer(
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
         currentPositionUs = positionUs
         val prevPositionUs = lastRenderPositionUs
-        val offset = syncOffsetUs.get()
+        val offset = syncOffsetUs.get() + (autoOffsetUsProvider?.invoke(positionUs) ?: 0L)
         val adjustedUs = if (offset != 0L) (positionUs - offset).coerceAtLeast(0L) else positionUs
         baseRenderer.render(adjustedUs, elapsedRealtimeUs)
 
