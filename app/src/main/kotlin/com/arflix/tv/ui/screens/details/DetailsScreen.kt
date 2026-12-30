@@ -1011,6 +1011,7 @@ fun DetailsScreen(
             addonOrderedIds = uiState.addonOrderedIds,
             completedAddons = uiState.completedAddons,
             totalAddons = uiState.totalAddons,
+            isEpisode = mediaType == MediaType.TV,
             onFocusedStream = { stream ->
                 viewModel.prewarmStreamsAround(stream, uiState.streams)
             },

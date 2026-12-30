@@ -37,6 +37,8 @@ import com.arflix.tv.util.HlsDownloadUtil
 import com.arflix.tv.data.repository.DownloadsRepository
 import com.arflix.tv.util.AppLogger
 import com.arflix.tv.util.Constants
+import com.arflix.tv.util.smartstream.DeviceCapabilityProfiler
+import com.arflix.tv.util.smartstream.SmartStreamScorer
 import com.arflix.tv.util.isSubtitleLangDisabled
 import com.arflix.tv.util.normalizeSubtitleLang
 import com.arflix.tv.util.settingsDataStore
@@ -106,6 +108,11 @@ data class PlayerUiState(
     // "auto_play_next" DataStore setting so the player can respect the toggle
     // and so the post-episode overlay can show a Continue/Cancel prompt.
     val autoPlayNext: Boolean = true,
+    val autoPlayNextCountdownSec: Int = 10,
+    val autoPlayMaxQuality: String = "Any",
+    val autoSubtitleMode: String = "always",
+    val autoSyncSubtitles: Boolean = false,
+    val isSubtitleAutoSelected: Boolean = false,
     // Volume boost in decibels. 0 = disabled, up to 15 dB. The player observes this
     // and attaches a LoudnessEnhancer to the ExoPlayer audio session. Issue #88.
     val volumeBoostDb: Int = 0,
@@ -196,6 +203,8 @@ class PlayerViewModel @Inject constructor(
     private var currentBackdrop: String? = null
     private var currentEpisodeTitle: String? = null
     private var currentOriginalLanguage: String? = null
+    private var currentAutoSubtitleMode: String = "always"
+    private var currentAutoPlayMaxQuality: String = "Any"
     private var currentAirDate: String? = null
     private var currentGenreIds: List<Int> = emptyList()
     private var currentItemTitle: String = ""
@@ -284,6 +293,10 @@ class PlayerViewModel @Inject constructor(
     private fun secondarySubtitleKey() = profileManager.profileStringKey("secondary_subtitle")
     private fun frameRateMatchingModeKey() = profileManager.profileStringKey("frame_rate_matching_mode")
     private fun autoPlayNextKey() = profileManager.profileBooleanKey("auto_play_next")
+    private fun autoPlayNextCountdownKey() = profileManager.profileStringKey("auto_play_next_countdown_sec")
+    private fun autoPlayMaxQualityKey() = profileManager.profileStringKey("auto_play_max_quality")
+    private fun autoSubtitleModeKey() = profileManager.profileStringKey("auto_subtitle_mode")
+    private fun autoSyncSubtitlesKey() = profileManager.profileBooleanKey("auto_sync_subtitles")
     private fun showLoadingStatsKey() = profileManager.profileBooleanKey("show_loading_stats")
     private val gson = Gson()
     private val knownLanguageCodes = setOf(
@@ -422,6 +435,15 @@ class PlayerViewModel @Inject constructor(
             val subStylized = prefs[profileManager.profileBooleanKey("subtitle_stylized")] ?: true
             val subOffset = prefs[profileManager.profileStringKey("subtitle_offset")] ?: "Bottom"
             val autoPlayNext = prefs[autoPlayNextKey()] ?: true
+            val autoPlayNextCountdownSec = prefs[autoPlayNextCountdownKey()]?.toIntOrNull()
+                ?.takeIf { it in setOf(0, 5, 10, 15) } ?: 10
+            val autoPlayMaxQuality = prefs[autoPlayMaxQualityKey()]?.trim().orEmpty()
+                .takeIf { it in setOf("Any", "720p", "1080p", "4K") } ?: "Any"
+            val autoSubtitleMode = prefs[autoSubtitleModeKey()]?.trim()?.lowercase()
+                ?.takeIf { it in setOf("always", "english_only", "non_english_only", "off") } ?: "always"
+            val autoSyncSubtitles = prefs[autoSyncSubtitlesKey()] ?: false
+            currentAutoSubtitleMode = autoSubtitleMode
+            currentAutoPlayMaxQuality = autoPlayMaxQuality
             val showLoadingStats = prefs[showLoadingStatsKey()] ?: true
             val volumeBoostDb = prefs[profileManager.profileStringKey("volume_boost_db")]
                 ?.toIntOrNull()?.coerceIn(0, 15) ?: 0
@@ -461,6 +483,10 @@ class PlayerViewModel @Inject constructor(
                 subtitleStylized = subStylized,
                 subtitleOffset = subOffset,
                 autoPlayNext = autoPlayNext,
+                autoPlayNextCountdownSec = autoPlayNextCountdownSec,
+                autoPlayMaxQuality = autoPlayMaxQuality,
+                autoSubtitleMode = autoSubtitleMode,
+                autoSyncSubtitles = autoSyncSubtitles,
                 showLoadingStats = showLoadingStats,
                 volumeBoostDb = volumeBoostDb,
                 addonOrderedIds = orderedAddonIds,
@@ -1347,10 +1373,33 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
+    private fun isEnglishOriginalLanguage(lang: String?): Boolean {
+        val norm = lang?.trim()?.lowercase().orEmpty()
+        return norm == "en" || norm.startsWith("en-") || norm.startsWith("en_") || norm == "english"
+    }
+
+    private fun shouldAutoSelectSubtitle(mode: String, originalLanguage: String?): Boolean {
+        return when (mode) {
+            "off" -> false
+            "english_only" -> isEnglishOriginalLanguage(originalLanguage)
+            "non_english_only" -> !originalLanguage.isNullOrBlank() && !isEnglishOriginalLanguage(originalLanguage)
+            else -> true
+        }
+    }
+
+    private fun maxQualityScoreCap(cap: String): Int = when (cap) {
+        "720p" -> 2
+        "1080p" -> 3
+        "4K" -> 4
+        else -> Int.MAX_VALUE
+    }
+
     private fun applyPreferredSubtitle(preference: String, subtitles: List<Subtitle>, fallbackLanguage: String?) {
         if (hasManualSubtitleSelection) return
-        if (isSubtitleDisabledPreference(preference)) {
-            _uiState.value = _uiState.value.copy(selectedSubtitle = null)
+        if (isSubtitleDisabledPreference(preference) || !shouldAutoSelectSubtitle(currentAutoSubtitleMode, currentOriginalLanguage)) {
+            translationManager.isEnabled = false
+            aiSourceSubtitle = null
+            _uiState.value = _uiState.value.copy(selectedSubtitle = null, isAiTranslating = false, isSubtitleAutoSelected = false)
             return
         }
 
@@ -1459,7 +1508,7 @@ class PlayerViewModel @Inject constructor(
                     if (current == null || !(current.isEmbedded && !externalMatch.isEmbedded)) {
                         translationManager.isEnabled = false
                         aiSourceSubtitle = null
-                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false, isAiAvailable = false, aiTargetLanguageName = "")
+                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false, isAiAvailable = false, aiTargetLanguageName = "", isSubtitleAutoSelected = true)
                     }
                 }
             }
@@ -1483,10 +1532,10 @@ class PlayerViewModel @Inject constructor(
                     translationManager.isEnabled = false
                     if (aiEnabledForLanguage) {
                         // Keep AI available in picker — user can still activate it manually
-                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false)
+                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false, isSubtitleAutoSelected = true)
                     } else {
                         aiSourceSubtitle = null
-                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false, isAiAvailable = false, aiTargetLanguageName = "")
+                        _uiState.value = _uiState.value.copy(selectedSubtitle = externalMatch, isAiTranslating = false, isAiAvailable = false, aiTargetLanguageName = "", isSubtitleAutoSelected = true)
                     }
                 }
             }
@@ -1757,38 +1806,28 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun autoplaySelectBest(streams: List<StreamSource>, preferredLanguage: String) {
-        val healthyStreams = streams
-        val hasExplicitPreferred =
-            !currentPreferredBingeGroup.isNullOrBlank() ||
-                !currentPreferredAddonId.isNullOrBlank() ||
-                !currentPreferredSourceName.isNullOrBlank()
-        val preferredFromBingeGroup = currentPreferredBingeGroup?.let { preferredGroup ->
-            healthyStreams.firstOrNull { stream ->
-                stream.behaviorHints?.bingeGroup == preferredGroup &&
-                    (currentPreferredAddonId?.let { stream.addonId == it } ?: true)
-            } ?: healthyStreams.firstOrNull { stream ->
-                stream.behaviorHints?.bingeGroup == preferredGroup
-            }
-        }
-
-        val preferredNavigationCandidate = healthyStreams.firstOrNull { s ->
-            val addonMatch = currentPreferredAddonId?.let { s.addonId == it } ?: true
-            val sourceMatch = currentPreferredSourceName?.let { s.source == it } ?: true
-            addonMatch && sourceMatch
-        } ?: healthyStreams.firstOrNull { s ->
-            currentPreferredAddonId?.let { s.addonId == it } ?: false
-        }
-
-        val stabilitySelected = pickPreferredStream(healthyStreams, preferredLanguage)
-        val selected = if (hasExplicitPreferred) {
-            preferredFromBingeGroup ?: preferredNavigationCandidate ?: stabilitySelected ?: healthyStreams.first()
+        val device = DeviceCapabilityProfiler.profile(context)
+        val isEpisode = currentMediaType == MediaType.TV
+        val preferredPool = if (!preferredLanguage.equals("none", ignoreCase = true) && preferredLanguage.isNotBlank()) {
+            streams.filter { streamLanguageScore(it, preferredLanguage) > 0 }.ifEmpty { streams }
         } else {
-            stabilitySelected ?: healthyStreams.first()
+            streams
         }
+        val bestScored = SmartStreamScorer.pickBest(
+            streams = preferredPool,
+            device = device,
+            isEpisode = isEpisode,
+            maxQualityCap = currentAutoPlayMaxQuality,
+            preferredBingeGroup = currentPreferredBingeGroup,
+            hostHealthPenalty = { streamRepository.getPlaybackHostHealthPenalty(it) },
+            addonHealthBias = { streamRepository.getAddonHealthBias(it) }
+        )
+        val selected = bestScored?.stream ?: preferredPool.first()
         playbackDiag(
             "autoplaySelected selected=${streamDiag(selected)} " +
-                "preferredNavigation=${streamDiag(preferredNavigationCandidate)} " +
-                "usedPreferred=${hasExplicitPreferred && (selected === preferredFromBingeGroup || selected === preferredNavigationCandidate)}"
+                "score=${bestScored?.score} reasons=${bestScored?.reasons} " +
+                "maxLines=${device.maxComfortableLines} cellular=${device.onCellularOrMetered} " +
+                "dv=${device.supportsDolbyVision} hdr=${device.supportsHdr}"
         )
         selectStream(selected)
     }
@@ -1835,23 +1874,18 @@ class PlayerViewModel @Inject constructor(
         streams: List<StreamSource>,
         preferredLanguage: String
     ): List<StreamSource> {
-        // "None" preference: trust the scraping addon's ordering (like Nuvio) and keep
-        // the list as returned so the addon's top result is the one autoplay picks.
         if (preferredLanguage.equals("none", ignoreCase = true)) return streams
-
-        return streams.sortedWith(
-            // Preferred audio language is the primary criterion so a release in the
-            // user's language wins over a larger / higher-quality release in another
-            // language (e.g. Polish over a bigger Russian rip). Quality and size only
-            // decide between sources that match the language preference equally.
-            compareByDescending<StreamSource> { streamLanguageScore(it, preferredLanguage) }
-                .thenByDescending { playbackPriorityScore(it) }
-                .thenBy { streamRepository.getPlaybackHostHealthPenalty(it) }
-                .thenByDescending { parseSize(it.size) }
-                .thenByDescending { if (it.behaviorHints?.cached == true) 1 else 0 }
-                .thenBy { if (it.behaviorHints?.notWebReady == true) 1 else 0 }
-                .thenByDescending { streamRepository.getAddonHealthBias(it.addonId) }
-        )
+        val device = DeviceCapabilityProfiler.profile(context)
+        val isEpisode = currentMediaType == MediaType.TV
+        return SmartStreamScorer.rank(
+            streams = streams,
+            device = device,
+            isEpisode = isEpisode,
+            maxQualityCap = currentAutoPlayMaxQuality,
+            preferredBingeGroup = currentPreferredBingeGroup,
+            hostHealthPenalty = { streamRepository.getPlaybackHostHealthPenalty(it) },
+            addonHealthBias = { streamRepository.getAddonHealthBias(it) }
+        ).map { it.stream }
     }
 
     fun prewarmStream(stream: StreamSource) {
@@ -2320,6 +2354,7 @@ class PlayerViewModel @Inject constructor(
         _uiState.value = _uiState.value.copy(
             selectedSubtitle = subtitle,
             isAiTranslating = false,
+            isSubtitleAutoSelected = false,
             subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + 1
         )
         recordSubtitleUsage(subtitle)

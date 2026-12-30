@@ -92,11 +92,105 @@ import com.arflix.tv.data.model.StreamSource
 import com.arflix.tv.ui.focus.arvioDpadFocusGroup
 import com.arflix.tv.ui.theme.ArflixTypography
 import com.arflix.tv.util.LocalDeviceType
+import com.arflix.tv.util.smartstream.DeviceCapabilityProfiler
+import com.arflix.tv.util.smartstream.ScoredStream
+import com.arflix.tv.util.smartstream.SmartStreamScorer
 import com.arflix.tv.ui.theme.Pink
 import com.arflix.tv.ui.theme.TextPrimary
 import com.arflix.tv.ui.theme.TextSecondary
 import androidx.compose.ui.res.stringResource
 import com.arflix.tv.R
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun BestForDeviceCard(
+    pick: ScoredStream,
+    isFocused: Boolean,
+    isCompact: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = Pink
+    val bg = if (isFocused) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f)
+    val borderColor = if (isFocused) accent else accent.copy(alpha = 0.35f)
+    val iconFg = if ((0.299f * accent.red + 0.587f * accent.green + 0.114f * accent.blue) > 0.5f) {
+        Color.Black
+    } else {
+        Color.White
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(if (isFocused) 2.dp else 1.dp, borderColor, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = if (isCompact) 10.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (isCompact) 34.dp else 38.dp)
+                .background(accent, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Bolt,
+                contentDescription = null,
+                tint = iconFg,
+                modifier = Modifier.size(if (isCompact) 20.dp else 22.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Play best for this device",
+                style = ArflixTypography.body.copy(
+                    fontSize = if (isCompact) 14.sp else 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (pick.summary.isNotBlank()) {
+                Text(
+                    text = pick.summary,
+                    style = ArflixTypography.caption.copy(fontSize = 11.sp),
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (pick.reasons.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    pick.reasons.forEach { reason ->
+                        Box(
+                            modifier = Modifier
+                                .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = reason,
+                                style = ArflixTypography.caption.copy(fontSize = 10.sp),
+                                color = TextPrimary.copy(alpha = 0.9f),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Icon(
+            imageVector = Icons.Default.PlayArrow,
+            contentDescription = null,
+            tint = if (isFocused) accent else TextSecondary,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
 
 // Modern glassy colors
 private val GlassWhite = Color.White.copy(alpha = 0.08f)
@@ -123,10 +217,24 @@ fun StreamSelector(
     addonOrderedIds: List<String> = emptyList(),
     completedAddons: Int = 0,
     totalAddons: Int = 0,
+    isEpisode: Boolean = false,
+    maxQualityCap: String = "Any",
     onFocusedStream: (StreamSource) -> Unit = {},
     onSelect: (StreamSource) -> Unit = {},
     onClose: () -> Unit = {}
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val deviceProfile = remember(isVisible, context) {
+        DeviceCapabilityProfiler.profile(context)
+    }
+    val bestForDevice = remember(streams, isEpisode, maxQualityCap, deviceProfile) {
+        SmartStreamScorer.pickBest(
+            streams = streams,
+            device = deviceProfile,
+            isEpisode = isEpisode,
+            maxQualityCap = maxQualityCap
+        )
+    }
     var focusedIndex by remember { mutableIntStateOf(0) }
     var focusedTabIndex by remember { mutableIntStateOf(0) }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
@@ -147,11 +255,11 @@ fun StreamSelector(
         }
     }
 
-    // Request focus when visible
+    // Request focus when visible (start on "Play best for this device" card when available)
     LaunchedEffect(isVisible) {
         if (isVisible) {
             focusRequester.requestFocus()
-            focusedIndex = 0
+            focusedIndex = if (bestForDevice != null) -1 else 0
             focusedTabIndex = 0
             selectedTabIndex = 0
             focusZone = "streams"
@@ -247,14 +355,15 @@ fun StreamSelector(
 
     // Scroll to focused item
     LaunchedEffect(focusedIndex) {
-        if (flatStreams.isNotEmpty() && focusedIndex < flatStreams.size) {
+        if (focusedIndex >= 0 && flatStreams.isNotEmpty() && focusedIndex < flatStreams.size) {
             listState.animateScrollToItem(focusedIndex)
         }
     }
 
-    LaunchedEffect(isVisible, focusZone, focusedIndex, flatStreams) {
+    LaunchedEffect(isVisible, focusZone, focusedIndex, flatStreams, bestForDevice) {
         if (isVisible && focusZone == "streams") {
-            flatStreams.getOrNull(focusedIndex)?.let(onFocusedStream)
+            val target = if (focusedIndex == -1) bestForDevice?.stream else flatStreams.getOrNull(focusedIndex)
+            target?.let(onFocusedStream)
         }
     }
 
@@ -296,7 +405,8 @@ fun StreamSelector(
                                         focusedIndex = 0  // Reset stream selection
                                     }
                                 } else {
-                                    if (focusedIndex > 0) focusedIndex--
+                                    val minIdx = if (bestForDevice != null) -1 else 0
+                                    if (focusedIndex > minIdx) focusedIndex--
                                 }
                                 true
                             }
@@ -331,7 +441,9 @@ fun StreamSelector(
                                 if (focusZone == "tabs") {
                                     // Tab already selected on focus, just move to streams
                                     focusZone = "streams"
-                                    focusedIndex = 0
+                                    focusedIndex = if (bestForDevice != null) -1 else 0
+                                } else if (focusedIndex == -1 && bestForDevice != null) {
+                                    onSelect(bestForDevice.stream)
                                 } else {
                                     flatStreams.getOrNull(focusedIndex)?.let { stream ->
                                         onSelect(stream)
@@ -467,6 +579,17 @@ fun StreamSelector(
                         color = TextPrimary,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
                     )
+
+                    // "Play best for this device" shortcut card
+                    if (bestForDevice != null) {
+                        BestForDeviceCard(
+                            pick = bestForDevice,
+                            isFocused = focusZone == "streams" && focusedIndex == -1,
+                            isCompact = false,
+                            onClick = { onSelect(bestForDevice.stream) },
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                        )
+                    }
 
                     if (streams.isEmpty()) {
                         val stillSearching = isLoading || (completedAddons < totalAddons && totalAddons > 0)
@@ -646,6 +769,17 @@ fun StreamSelector(
                                 }
                             }
                         }
+                    }
+
+                    // "Play best for this device" shortcut card (Mobile)
+                    if (bestForDevice != null) {
+                        BestForDeviceCard(
+                            pick = bestForDevice,
+                            isFocused = false,
+                            isCompact = true,
+                            onClick = { onSelect(bestForDevice.stream) },
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
                     }
 
                     // Stream list or loading/empty states

@@ -98,10 +98,12 @@ fun NextEpisodeOverlay(
         }
     }
     
-    // Countdown timer
-    LaunchedEffect(isVisible) {
+    // Countdown timer (0 = manual Play / Cancel only, no auto-advance)
+    LaunchedEffect(isVisible, countdownSeconds) {
         if (isVisible) {
             countdown = countdownSeconds
+            progress = 1f
+            if (countdownSeconds <= 0) return@LaunchedEffect
             while (countdown > 0) {
                 delay(1000)
                 countdown--
@@ -187,7 +189,7 @@ fun NextEpisodeOverlay(
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         Text(
-                            text = "in ${countdown}s",
+                            text = if (countdownSeconds > 0) "in ${countdown}s" else "Manual",
                             style = ArflixTypography.body,
                             color = TextSecondary
                         )

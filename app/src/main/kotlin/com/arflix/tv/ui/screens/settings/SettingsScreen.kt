@@ -213,9 +213,9 @@ private val tvGeneralSectionIds = setOf(
 private fun tvGeneralRowsForSection(section: String): List<Int> {
     return when (section) {
         "language" -> listOf(0, 3)
-        "subtitles" -> listOf(1, 2, 4, 5, 6, 7, 8, 9)
+        "subtitles" -> listOf(1, 2, 37, 38, 4, 5, 6, 7, 8, 9)
         "ai_subtitles" -> listOf(28, 29, 30, 31, 32, 33)
-        "playback" -> listOf(10, 11, 12, 13, 14, 34, 16, 15, 27)
+        "playback" -> listOf(10, 40, 11, 12, 39, 13, 14, 34, 16, 15, 27)
         "appearance" -> listOf(17, 18, 20, 21, 24, 23, 22, 36)
         "profiles" -> listOf(19)
         "network" -> listOf(25, 26, 35)
@@ -848,6 +848,10 @@ fun SettingsScreen(
                                                 10 -> viewModel.setAutoPlayNext(!uiState.autoPlayNext)
                                                 11 -> viewModel.setAutoPlaySingleSource(!uiState.autoPlaySingleSource)
                                                 12 -> viewModel.cycleAutoPlayMinQuality()
+                                                37 -> viewModel.cycleAutoSubtitleMode()
+                                                38 -> viewModel.setAutoSyncSubtitles(!uiState.autoSyncSubtitles)
+                                                39 -> viewModel.cycleAutoPlayMaxQuality()
+                                                40 -> viewModel.cycleAutoPlayNextCountdown()
                                                 13 -> viewModel.setTrailerAutoPlay(!uiState.trailerAutoPlay)
                                                 14 -> viewModel.setTrailerSoundEnabled(!uiState.trailerSoundEnabled)
                                                 15 -> viewModel.cycleFrameRateMatchingMode()
@@ -1238,6 +1242,10 @@ fun SettingsScreen(
                             autoPlayNext = uiState.autoPlayNext,
                             autoPlaySingleSource = uiState.autoPlaySingleSource,
                             autoPlayMinQuality = uiState.autoPlayMinQuality,
+                            autoPlayMaxQuality = uiState.autoPlayMaxQuality,
+                            autoPlayNextCountdownSec = uiState.autoPlayNextCountdownSec,
+                            autoSubtitleMode = uiState.autoSubtitleMode,
+                            autoSyncSubtitles = uiState.autoSyncSubtitles,
                             contentLanguage = uiState.contentLanguage,
                             subtitleSize = uiState.subtitleSize,
                             subtitleColor = uiState.subtitleColor,
@@ -1260,6 +1268,10 @@ fun SettingsScreen(
                             onAutoPlayToggle = { viewModel.setAutoPlayNext(it) },
                             onAutoPlaySingleSourceToggle = { viewModel.setAutoPlaySingleSource(it) },
                             onAutoPlayMinQualityClick = { viewModel.cycleAutoPlayMinQuality() },
+                            onAutoPlayMaxQualityClick = { viewModel.cycleAutoPlayMaxQuality() },
+                            onAutoPlayNextCountdownClick = { viewModel.cycleAutoPlayNextCountdown() },
+                            onAutoSubtitleModeClick = { viewModel.cycleAutoSubtitleMode() },
+                            onAutoSyncSubtitlesToggle = { viewModel.setAutoSyncSubtitles(it) },
                             trailerAutoPlay = uiState.trailerAutoPlay,
                             onTrailerAutoPlayToggle = { viewModel.setTrailerAutoPlay(it) },
                             trailerSoundEnabled = uiState.trailerSoundEnabled,
@@ -3512,6 +3524,20 @@ private fun MobileSettingsSubPage(
                         onClick = { viewModel.cycleAutoPlayMinQuality() }
                     )
                     MobileSettingsRow(
+                        icon = Icons.Default.HighQuality,
+                        title = "Auto-Play Max Quality",
+                        value = uiState.autoPlayMaxQuality,
+                        isFocused = false,
+                        onClick = { viewModel.cycleAutoPlayMaxQuality() }
+                    )
+                    MobileSettingsRow(
+                        icon = Icons.Default.Schedule,
+                        title = "Next Episode Countdown",
+                        value = if (uiState.autoPlayNextCountdownSec <= 0) "Off" else "${uiState.autoPlayNextCountdownSec}s",
+                        isFocused = false,
+                        onClick = { viewModel.cycleAutoPlayNextCountdown() }
+                    )
+                    MobileSettingsRow(
                         icon = Icons.Default.Movie,
                         title = stringResource(R.string.trailer_auto_play),
                         value = if (uiState.trailerAutoPlay) "On" else "Off",
@@ -3617,8 +3643,24 @@ private fun MobileSettingsSubPage(
                         subtitle = stringResource(R.string.filter_subtitles_desc),
                         value = if (uiState.filterSubtitlesByLanguage) "On" else "Off",
                         isFocused = false,
-                        showDivider = false,
                         onClick = { viewModel.setFilterSubtitlesByLanguage(!uiState.filterSubtitlesByLanguage) }
+                    )
+                    MobileSettingsRow(
+                        icon = Icons.Default.Subtitles,
+                        title = "Auto-Subtitle Condition",
+                        subtitle = "Choose when subtitles auto-enable based on TMDB language",
+                        value = formatAutoSubtitleModeLabel(uiState.autoSubtitleMode),
+                        isFocused = false,
+                        onClick = { viewModel.cycleAutoSubtitleMode() }
+                    )
+                    MobileSettingsRow(
+                        icon = Icons.Default.Subtitles,
+                        title = "Auto-Sync Subtitles",
+                        subtitle = "Run hybrid auto-sync when an external subtitle is auto-selected",
+                        value = if (uiState.autoSyncSubtitles) "On" else "Off",
+                        isFocused = false,
+                        showDivider = false,
+                        onClick = { viewModel.setAutoSyncSubtitles(!uiState.autoSyncSubtitles) }
                     )
                 }
                 MobileSettingsCategory(title = stringResource(R.string.ai_subtitles_section)) {
@@ -4576,6 +4618,13 @@ private fun tvSettingsFocusedHelp(section: String, focusedIndex: Int): TvSetting
     }
 }
 
+private fun formatAutoSubtitleModeLabel(mode: String): String = when (mode.trim().lowercase()) {
+    "english_only" -> "English only"
+    "non_english_only" -> "Non-English only"
+    "off" -> "Off"
+    else -> "Always"
+}
+
 private fun formatCompactCount(value: Int): String {
     return when {
         value >= 1_000_000 -> "${value / 1_000_000}M"
@@ -4597,6 +4646,10 @@ private fun TvGeneralSettingsRows(
     autoPlayNext: Boolean,
     autoPlaySingleSource: Boolean,
     autoPlayMinQuality: String,
+    autoPlayMaxQuality: String = "Any",
+    autoPlayNextCountdownSec: Int = 10,
+    autoSubtitleMode: String = "always",
+    autoSyncSubtitles: Boolean = false,
     subtitleSize: String = "Medium",
     subtitleColor: String = "White",
     subtitleOffset: String = "Low",
@@ -4620,6 +4673,10 @@ private fun TvGeneralSettingsRows(
     onAutoPlayToggle: (Boolean) -> Unit,
     onAutoPlaySingleSourceToggle: (Boolean) -> Unit,
     onAutoPlayMinQualityClick: () -> Unit,
+    onAutoPlayMaxQualityClick: () -> Unit = {},
+    onAutoPlayNextCountdownClick: () -> Unit = {},
+    onAutoSubtitleModeClick: () -> Unit = {},
+    onAutoSyncSubtitlesToggle: (Boolean) -> Unit = {},
     onDeviceModeClick: () -> Unit = {},
     onContentLanguageClick: () -> Unit = {},
     onSkipProfileSelectionToggle: (Boolean) -> Unit = {},
@@ -4711,6 +4768,10 @@ private fun TvGeneralSettingsRows(
                 10 -> SettingsToggleRow(stringResource(R.string.auto_play_next_title), stringResource(R.string.auto_play_desc), autoPlayNext, focusedIndex == localIndex, onAutoPlayToggle, Modifier.settingsFocusSlot(localIndex))
                 11 -> SettingsToggleRow(stringResource(R.string.autoplay), stringResource(R.string.autoplay_desc), autoPlaySingleSource, focusedIndex == localIndex, onAutoPlaySingleSourceToggle, Modifier.settingsFocusSlot(localIndex))
                 12 -> SettingsRow(Icons.Default.HighQuality, stringResource(R.string.auto_play_min_quality), stringResource(R.string.auto_play_quality_desc), autoPlayMinQuality, focusedIndex == localIndex, onAutoPlayMinQualityClick, Modifier.settingsFocusSlot(localIndex))
+                37 -> SettingsRow(Icons.Default.Subtitles, "Auto-Subtitle Condition", "Auto-enable subtitles by TMDB original language", formatAutoSubtitleModeLabel(autoSubtitleMode), focusedIndex == localIndex, onAutoSubtitleModeClick, Modifier.settingsFocusSlot(localIndex))
+                38 -> SettingsToggleRow("Auto-Sync Subtitles", "Run hybrid sync when an external subtitle is auto-selected", autoSyncSubtitles, focusedIndex == localIndex, onAutoSyncSubtitlesToggle, Modifier.settingsFocusSlot(localIndex))
+                39 -> SettingsRow(Icons.Default.HighQuality, "Auto-Play Max Quality", "Cap automatic stream selection resolution", autoPlayMaxQuality, focusedIndex == localIndex, onAutoPlayMaxQualityClick, Modifier.settingsFocusSlot(localIndex))
+                40 -> SettingsRow(Icons.Default.Schedule, "Next Episode Countdown", "Delay before auto-advancing (Off = manual)", if (autoPlayNextCountdownSec <= 0) "Off" else "${autoPlayNextCountdownSec}s", focusedIndex == localIndex, onAutoPlayNextCountdownClick, Modifier.settingsFocusSlot(localIndex))
                 13 -> SettingsToggleRow(stringResource(R.string.trailer_auto_play), stringResource(R.string.trailer_desc), trailerAutoPlay, focusedIndex == localIndex, onTrailerAutoPlayToggle, Modifier.settingsFocusSlot(localIndex))
                 14 -> SettingsToggleRow(stringResource(R.string.trailer_sound), stringResource(R.string.trailer_sound_desc), trailerSoundEnabled, focusedIndex == localIndex, onTrailerSoundEnabledToggle, Modifier.settingsFocusSlot(localIndex))
                 15 -> SettingsRow(Icons.Default.Movie, stringResource(R.string.frame_rate), stringResource(R.string.frame_rate_desc), frameRateMatchingMode, focusedIndex == localIndex, onFrameRateMatchingClick, Modifier.settingsFocusSlot(localIndex))
@@ -4785,6 +4846,10 @@ private fun GeneralSettings(
     autoPlayNext: Boolean,
     autoPlaySingleSource: Boolean,
     autoPlayMinQuality: String,
+    autoPlayMaxQuality: String = "Any",
+    autoPlayNextCountdownSec: Int = 10,
+    autoSubtitleMode: String = "always",
+    autoSyncSubtitles: Boolean = false,
     subtitleSize: String = "Medium",
     subtitleColor: String = "White",
     subtitleOffset: String = "Low",
@@ -4807,6 +4872,10 @@ private fun GeneralSettings(
     onAutoPlayToggle: (Boolean) -> Unit,
     onAutoPlaySingleSourceToggle: (Boolean) -> Unit,
     onAutoPlayMinQualityClick: () -> Unit,
+    onAutoPlayMaxQualityClick: () -> Unit = {},
+    onAutoPlayNextCountdownClick: () -> Unit = {},
+    onAutoSubtitleModeClick: () -> Unit = {},
+    onAutoSyncSubtitlesToggle: (Boolean) -> Unit = {},
     onDeviceModeClick: () -> Unit = {},
     onContentLanguageClick: () -> Unit = {},
     onSkipProfileSelectionToggle: (Boolean) -> Unit = {},

@@ -98,8 +98,10 @@ data class SettingsUiState(
     val cardLayoutMode: String = CARD_LAYOUT_MODE_LANDSCAPE,
     val frameRateMatchingMode: String = "Off",
     val autoPlayNext: Boolean = true,
+    val autoPlayNextCountdownSec: Int = 10,
     val autoPlaySingleSource: Boolean = true,
     val autoPlayMinQuality: String = "Any",
+    val autoPlayMaxQuality: String = "Any",
     val dnsProvider: String = "System DNS",
     val dnsProviderOptions: List<String> = listOf("System DNS", "Cloudflare", "Google", "AdGuard"),
     val customUserAgent: String = "",
@@ -109,6 +111,8 @@ data class SettingsUiState(
     val subtitleOffset: String = "Bottom",
     val subtitleStylized: Boolean = true,
     val filterSubtitlesByLanguage: Boolean = true,
+    val autoSubtitleMode: String = "always",
+    val autoSyncSubtitles: Boolean = false,
     val secondarySubtitle: String = "Off",
     val trailerAutoPlay: Boolean = false,
     val trailerSoundEnabled: Boolean = false,
@@ -268,6 +272,8 @@ class SettingsViewModel @Inject constructor(
     private fun autoPlaySingleSourceKeyFor(profileId: String) = profileManager.profileBooleanKeyFor(profileId, "auto_play_single_source")
     private fun autoPlayMinQualityKey() = profileManager.profileStringKey("auto_play_min_quality")
     private fun autoPlayMinQualityKeyFor(profileId: String) = profileManager.profileStringKeyFor(profileId, "auto_play_min_quality")
+    private fun autoPlayMaxQualityKey() = profileManager.profileStringKey("auto_play_max_quality")
+    private fun autoPlayNextCountdownKey() = profileManager.profileStringKey("auto_play_next_countdown_sec")
     private fun trailerAutoPlayKey() = profileManager.profileBooleanKey("trailer_auto_play")
     private fun trailerSoundEnabledKey() = profileManager.profileBooleanKey("trailer_sound_enabled")
     private fun trailerDelayKey() = profileManager.profileStringKey("trailer_delay_seconds")
@@ -286,6 +292,8 @@ class SettingsViewModel @Inject constructor(
     private fun subtitleStyleKey() = profileManager.profileStringKey("subtitle_style")
     private fun subtitleStylizedKey() = profileManager.profileBooleanKey("subtitle_stylized")
     private fun filterSubtitlesByLanguageKey() = profileManager.profileBooleanKey("filter_subtitles_by_lang")
+    private fun autoSubtitleModeKey() = profileManager.profileStringKey("auto_subtitle_mode")
+    private fun autoSyncSubtitlesKey() = profileManager.profileBooleanKey("auto_sync_subtitles")
     private fun secondarySubtitleKey() = profileManager.profileStringKey("secondary_subtitle")
     private val dnsProviderKey = stringPreferencesKey(OkHttpProvider.DNS_PROVIDER_PREF_KEY)
     private val customUserAgentKey = stringPreferencesKey(OkHttpProvider.USER_AGENT_PREF_KEY)
@@ -448,6 +456,8 @@ class SettingsViewModel @Inject constructor(
                 context.settingsDataStore.edit { it[autoPlayNextKey()] = true }
             }
             val autoPlayMinQuality = normalizeAutoPlayMinQuality(prefs[autoPlayMinQualityKey()])
+            val autoPlayMaxQuality = normalizeAutoPlayMinQuality(prefs[autoPlayMaxQualityKey()])
+            val autoPlayNextCountdownSec = normalizeCountdownSec(prefs[autoPlayNextCountdownKey()]?.toIntOrNull())
             val trailerAutoPlay = prefs[trailerAutoPlayKey()] ?: false
             val trailerSoundEnabled = prefs[trailerSoundEnabledKey()] ?: false
             val trailerDelaySeconds = prefs[trailerDelayKey()]?.toIntOrNull() ?: 2
@@ -478,6 +488,8 @@ class SettingsViewModel @Inject constructor(
             val subtitleOffset = prefs[subtitleOffsetKey()] ?: "Bottom"
             val subtitleStylized = prefs[subtitleStylizedKey()] ?: true
             val filterSubtitlesByLanguage = prefs[filterSubtitlesByLanguageKey()] ?: true
+            val autoSubtitleMode = normalizeAutoSubtitleMode(prefs[autoSubtitleModeKey()])
+            val autoSyncSubtitles = prefs[autoSyncSubtitlesKey()] ?: false
             val secondarySubtitle = prefs[secondarySubtitleKey()]?.trim()?.takeIf { it.isNotBlank() } ?: "Off"
             val dnsProviderValue = normalizeDnsProviderValue(prefs[dnsProviderKey])
             val customUserAgent = prefs[customUserAgentKey].orEmpty().trim()
@@ -533,8 +545,10 @@ class SettingsViewModel @Inject constructor(
                 cardLayoutMode = cardLayoutMode,
                 frameRateMatchingMode = frameRateMode,
                 autoPlayNext = autoPlay,
+                autoPlayNextCountdownSec = autoPlayNextCountdownSec,
                 autoPlaySingleSource = autoPlaySingleSource,
                 autoPlayMinQuality = autoPlayMinQuality,
+                autoPlayMaxQuality = autoPlayMaxQuality,
                 trailerAutoPlay = trailerAutoPlay,
                 trailerSoundEnabled = trailerSoundEnabled,
                 trailerDelaySeconds = trailerDelaySeconds,
@@ -548,6 +562,8 @@ class SettingsViewModel @Inject constructor(
                 subtitleOffset = subtitleOffset,
                 subtitleStylized = subtitleStylized,
                 filterSubtitlesByLanguage = filterSubtitlesByLanguage,
+                autoSubtitleMode = autoSubtitleMode,
+                autoSyncSubtitles = autoSyncSubtitles,
                 secondarySubtitle = secondarySubtitle,
                 dnsProvider = dnsProviderLabel(dnsProviderValue),
                 customUserAgent = customUserAgent,
@@ -1037,6 +1053,77 @@ class SettingsViewModel @Inject constructor(
             _uiState.value = _uiState.value.copy(autoPlayMinQuality = normalized)
             syncLocalStateToCloud(silent = true)
         }
+    }
+
+    fun cycleAutoPlayMaxQuality() {
+        val current = normalizeAutoPlayMinQuality(_uiState.value.autoPlayMaxQuality)
+        val next = when (current) {
+            "Any" -> "720p"
+            "720p" -> "1080p"
+            "1080p" -> "4K"
+            else -> "Any"
+        }
+        viewModelScope.launch {
+            context.settingsDataStore.edit { prefs ->
+                prefs[autoPlayMaxQualityKey()] = next
+            }
+            _uiState.value = _uiState.value.copy(autoPlayMaxQuality = next)
+            syncLocalStateToCloud(silent = true)
+        }
+    }
+
+    fun cycleAutoPlayNextCountdown() {
+        val current = normalizeCountdownSec(_uiState.value.autoPlayNextCountdownSec)
+        val next = when (current) {
+            10 -> 15
+            15 -> 0
+            0 -> 5
+            else -> 10
+        }
+        viewModelScope.launch {
+            context.settingsDataStore.edit { prefs ->
+                prefs[autoPlayNextCountdownKey()] = next.toString()
+            }
+            _uiState.value = _uiState.value.copy(autoPlayNextCountdownSec = next)
+            syncLocalStateToCloud(silent = true)
+        }
+    }
+
+    fun cycleAutoSubtitleMode() {
+        val current = normalizeAutoSubtitleMode(_uiState.value.autoSubtitleMode)
+        val next = when (current) {
+            "always" -> "english_only"
+            "english_only" -> "non_english_only"
+            "non_english_only" -> "off"
+            else -> "always"
+        }
+        viewModelScope.launch {
+            context.settingsDataStore.edit { prefs ->
+                prefs[autoSubtitleModeKey()] = next
+            }
+            _uiState.value = _uiState.value.copy(autoSubtitleMode = next)
+            syncLocalStateToCloud(silent = true)
+        }
+    }
+
+    fun setAutoSyncSubtitles(enabled: Boolean) {
+        viewModelScope.launch {
+            context.settingsDataStore.edit { prefs ->
+                prefs[autoSyncSubtitlesKey()] = enabled
+            }
+            _uiState.value = _uiState.value.copy(autoSyncSubtitles = enabled)
+            syncLocalStateToCloud(silent = true)
+        }
+    }
+
+    private fun normalizeAutoSubtitleMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "english_only", "non_english_only", "off", "always" -> raw.trim().lowercase()
+        else -> "always"
+    }
+
+    private fun normalizeCountdownSec(raw: Int?): Int = when (raw) {
+        0, 5, 10, 15 -> raw
+        else -> 10
     }
 
     fun toggleCardLayoutMode() {

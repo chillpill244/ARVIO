@@ -1722,9 +1722,33 @@ fun PlayerScreen(
         }
     }
 
-    // Clear auto-sync when switching to a different subtitle or disabling subtitles
-    LaunchedEffect(uiState.selectedSubtitle?.id, uiState.selectedStreamUrl) {
+    // Track last auto-synced key so cancelling/manual override never fights the user
+    var lastAutoTriggeredSyncKey by remember { mutableStateOf("") }
+
+    // Clear auto-sync when switching to a different subtitle or disabling subtitles;
+    // optionally auto-start hybrid sync when an external subtitle is auto-selected.
+    LaunchedEffect(uiState.selectedSubtitle?.id, uiState.selectedStreamUrl, uiState.autoSyncSubtitles, uiState.isSubtitleAutoSelected) {
         autoSyncController.clearAndCancel()
+        val sub = uiState.selectedSubtitle
+        val streamUrl = uiState.selectedStreamUrl.orEmpty()
+        if (uiState.autoSyncSubtitles &&
+            uiState.isSubtitleAutoSelected &&
+            sub != null &&
+            !sub.isEmbedded &&
+            sub.url.isNotBlank() &&
+            streamUrl.isNotBlank()
+        ) {
+            val key = "$streamUrl|${sub.id}"
+            if (key != lastAutoTriggeredSyncKey) {
+                lastAutoTriggeredSyncKey = key
+                val isAss = sub.url.lowercase().let { it.contains(".ass") || it.contains(".ssa") }
+                autoSyncController.startSync(
+                    streamUrl = streamUrl,
+                    subtitleUrl = sub.url,
+                    isAssHint = isAss
+                )
+            }
+        }
     }
 
     // Sync in-player subtitle delay with the renderer factory (microseconds = ms * 1000)
@@ -3553,6 +3577,8 @@ fun PlayerScreen(
             isLoading = uiState.isLoadingStreams,
             hasStreamingAddons = !uiState.isSetupError,
             addonOrderedIds = uiState.addonOrderedIds,
+            isEpisode = mediaType == MediaType.TV,
+            maxQualityCap = uiState.autoPlayMaxQuality,
             title = uiState.title,
             subtitle = if (seasonNumber != null && episodeNumber != null) {
                 "S$seasonNumber E$episodeNumber"
@@ -3606,7 +3632,7 @@ fun PlayerScreen(
             seasonNumber = pendingNextSeason,
             episodeNumber = pendingNextEpisode,
             episodeImage = uiState.backdropUrl,
-            countdownSeconds = 10,
+            countdownSeconds = uiState.autoPlayNextCountdownSec,
             focusedButtonOverride = nextEpisodePromptButton,
             onFocusedButtonChange = { nextEpisodePromptButton = it },
             onPlayNext = {
