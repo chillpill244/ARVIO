@@ -12,6 +12,7 @@ import com.arflix.tv.server.AiKeyConfigServer
 import com.arflix.tv.ui.screens.player.SubtitleAiModel
 import com.arflix.tv.util.DeviceIpAddress
 import com.arflix.tv.util.QrCodeGenerator
+import com.arflix.tv.data.api.SimklPinResponse
 import com.arflix.tv.data.api.TraktDeviceCode
 import com.arflix.tv.data.model.Addon
 import com.arflix.tv.data.model.CatalogConfig
@@ -41,6 +42,8 @@ import com.arflix.tv.data.repository.TvDeviceAuthSession
 import com.arflix.tv.data.repository.TvDeviceAuthStatusType
 import com.arflix.tv.data.repository.TraktRepository
 import com.arflix.tv.data.repository.TraktSyncService
+import com.arflix.tv.data.repository.simkl.SimklAuthManager
+import com.arflix.tv.data.repository.simkl.SimklSyncService
 import com.arflix.tv.data.repository.WatchlistRepository
 import com.arflix.tv.network.OkHttpProvider
 import com.arflix.tv.data.repository.SyncProgress
@@ -131,6 +134,14 @@ data class SettingsUiState(
     val isTraktAuthStarting: Boolean = false,
     val isTraktPolling: Boolean = false,
     val traktExpiration: String? = null,
+    // Simkl
+    val isSimklAuthenticated: Boolean = false,
+    val simklPin: SimklPinResponse? = null,
+    val isSimklAuthStarting: Boolean = false,
+    val isSimklPolling: Boolean = false,
+    val simklUsername: String? = null,
+    val isSimklSyncing: Boolean = false,
+    val simklLastSyncTime: String? = null,
     // Trakt Sync
     val isSyncing: Boolean = false,
     val syncProgress: SyncProgress = SyncProgress(),
@@ -217,6 +228,8 @@ class SettingsViewModel @Inject constructor(
     private val profileRepository: ProfileRepository,
     private val tvDeviceAuthRepository: TvDeviceAuthRepository,
     private val traktSyncService: TraktSyncService,
+    private val simklAuthManager: SimklAuthManager,
+    private val simklSyncService: SimklSyncService,
     private val cloudSyncRepository: CloudSyncRepository,
     private val launcherContinueWatchingRepository: LauncherContinueWatchingRepository,
     private val appUpdateRepository: AppUpdateRepository,
@@ -291,6 +304,7 @@ class SettingsViewModel @Inject constructor(
     private var lastObservedStalkerUrl: String = ""
 
     private var traktPollingJob: Job? = null
+    private var simklPollingJob: Job? = null
     private var plexHomeServerPollingJob: Job? = null
     private var plexHomeServerUrl: String? = null
     private var plexHomeServerDisplayName: String? = null
@@ -494,6 +508,9 @@ class SettingsViewModel @Inject constructor(
             val isLoggedIn = authState is AuthState.Authenticated
             val accountEmail = (authState as? AuthState.Authenticated)?.email
             val isTrakt = traktRepository.hasTrakt()
+            val isSimkl = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
+            val simklUsername = if (isSimkl) runCatching { simklAuthManager.getUsername() }.getOrNull() else null
+            val simklLastSync = if (isSimkl) runCatching { simklAuthManager.getLastSyncTime() }.getOrNull() else null
 
             // Get Trakt expiration if authenticated
             var traktExpiration: String? = null
@@ -540,6 +557,9 @@ class SettingsViewModel @Inject constructor(
                 accountEmail = accountEmail,
                 isTraktAuthenticated = isTrakt,
                 traktExpiration = traktExpiration,
+                isSimklAuthenticated = isSimkl,
+                simklUsername = simklUsername,
+                simklLastSyncTime = formatSyncTime(simklLastSync),
                 catalogs = existingCatalogs,
                 contentLanguage = contentLang,
                 deviceModeOverride = deviceModeOverride,
@@ -646,6 +666,26 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             val lastSync = traktSyncService.getLastSyncTime()
             _uiState.value = _uiState.value.copy(lastSyncTime = formatSyncTime(lastSync))
+        }
+
+        // Observe Simkl sync state & connection
+        viewModelScope.launch {
+            simklSyncService.isSyncing.collect { isSyncing ->
+                if (_uiState.value.isSimklSyncing != isSyncing) {
+                    _uiState.value = _uiState.value.copy(isSimklSyncing = isSyncing)
+                }
+            }
+        }
+        viewModelScope.launch {
+            simklAuthManager.observeConnected().collect { connected ->
+                val username = if (connected) runCatching { simklAuthManager.getUsername() }.getOrNull() else null
+                val lastSync = if (connected) runCatching { simklAuthManager.getLastSyncTime() }.getOrNull() else null
+                _uiState.value = _uiState.value.copy(
+                    isSimklAuthenticated = connected,
+                    simklUsername = username,
+                    simklLastSyncTime = formatSyncTime(lastSync)
+                )
+            }
         }
     }
 
@@ -2985,6 +3025,132 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    // ========== Simkl Authentication ==========
+
+    fun startSimklAuth() {
+        val current = _uiState.value
+        if (current.isSimklAuthStarting || current.isSimklPolling) return
+
+        viewModelScope.launch {
+            simklPollingJob?.cancel()
+            _uiState.value = _uiState.value.copy(
+                simklPin = null,
+                isSimklAuthStarting = true,
+                isSimklPolling = false,
+                toastMessage = null
+            )
+            try {
+                val pin = withContext(Dispatchers.IO) {
+                    simklAuthManager.startPinAuth()
+                }
+                _uiState.value = _uiState.value.copy(
+                    simklPin = pin,
+                    isSimklAuthStarting = false,
+                    isSimklAuthenticated = false,
+                    isSimklPolling = true
+                )
+                startSimklPolling(pin)
+            } catch (e: Exception) {
+                val message = when (e) {
+                    is retrofit2.HttpException -> "Simkl activation failed (${e.code()})"
+                    else -> e.message?.takeIf { it.isNotBlank() } ?: "Simkl activation failed"
+                }
+                _uiState.value = _uiState.value.copy(
+                    simklPin = null,
+                    isSimklAuthStarting = false,
+                    isSimklPolling = false,
+                    toastMessage = message,
+                    toastType = ToastType.ERROR
+                )
+            }
+        }
+    }
+
+    private fun startSimklPolling(pin: SimklPinResponse) {
+        simklPollingJob?.cancel()
+        simklPollingJob = viewModelScope.launch {
+            val expiresAt = System.currentTimeMillis() + (pin.expiresIn.coerceAtLeast(60) * 1000L)
+            val intervalMs = (pin.interval.coerceAtLeast(5) * 1000L)
+            var lastFailure: String? = null
+
+            while (System.currentTimeMillis() < expiresAt) {
+                delay(intervalMs)
+                try {
+                    val linked = withContext(Dispatchers.IO) {
+                        simklAuthManager.pollPinAuth(pin.userCode)
+                    }
+                    if (linked) {
+                        val username = runCatching { simklAuthManager.fetchUsername() }.getOrNull()
+                        _uiState.value = _uiState.value.copy(
+                            isSimklAuthenticated = true,
+                            simklPin = null,
+                            isSimklAuthStarting = false,
+                            isSimklPolling = false,
+                            simklUsername = username,
+                            toastMessage = "Simkl connected successfully",
+                            toastType = ToastType.SUCCESS
+                        )
+                        syncSimkl(force = true, silent = true)
+                        return@launch
+                    }
+                } catch (e: Exception) {
+                    lastFailure = when (e) {
+                        is retrofit2.HttpException -> "Simkl authorization failed (${e.code()})"
+                        else -> e.message?.takeIf { it.isNotBlank() } ?: "Simkl authorization failed"
+                    }
+                    break
+                }
+            }
+
+            _uiState.value = _uiState.value.copy(
+                simklPin = null,
+                isSimklAuthStarting = false,
+                isSimklPolling = false,
+                toastMessage = lastFailure ?: "Simkl activation code expired",
+                toastType = ToastType.ERROR
+            )
+        }
+    }
+
+    fun cancelSimklAuth() {
+        simklPollingJob?.cancel()
+        _uiState.value = _uiState.value.copy(
+            simklPin = null,
+            isSimklAuthStarting = false,
+            isSimklPolling = false
+        )
+    }
+
+    fun disconnectSimkl() {
+        viewModelScope.launch {
+            cancelSimklAuth()
+            simklAuthManager.disconnect()
+            simklSyncService.clearProfileCaches(deletePersisted = true)
+            _uiState.value = _uiState.value.copy(
+                isSimklAuthenticated = false,
+                simklUsername = null,
+                simklLastSyncTime = null,
+                toastMessage = "Simkl disconnected",
+                toastType = ToastType.SUCCESS
+            )
+        }
+    }
+
+    fun syncSimkl(force: Boolean = true, silent: Boolean = false) {
+        viewModelScope.launch {
+            val ok = runCatching { simklSyncService.syncIfNeeded(force = force) }.getOrDefault(false)
+            val lastSync = runCatching { simklAuthManager.getLastSyncTime() }.getOrNull()
+            _uiState.value = _uiState.value.copy(
+                simklLastSyncTime = formatSyncTime(lastSync),
+                toastMessage = if (silent) _uiState.value.toastMessage else if (ok) "Simkl synced" else "Simkl sync failed",
+                toastType = if (silent) _uiState.value.toastType else if (ok) ToastType.SUCCESS else ToastType.ERROR
+            )
+            if (ok) {
+                runCatching { launcherContinueWatchingRepository.refreshForCurrentProfile() }
+            }
+        }
+    }
+
     fun dismissToast() {
         _uiState.value = _uiState.value.copy(toastMessage = null)
     }
@@ -3003,6 +3169,7 @@ class SettingsViewModel @Inject constructor(
     override fun onCleared() {
         super.onCleared()
         traktPollingJob?.cancel()
+        simklPollingJob?.cancel()
         stopAiKeyServerInternal()
         plexHomeServerPollingJob?.cancel()
     }

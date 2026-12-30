@@ -27,6 +27,8 @@ import com.arflix.tv.data.repository.RecentPlaybackSnapshot
 import com.arflix.tv.data.repository.WatchHistoryEntry
 import com.arflix.tv.data.repository.WatchHistoryRepository
 import com.arflix.tv.data.repository.WatchlistRepository
+import com.arflix.tv.data.repository.simkl.SimklAuthManager
+import com.arflix.tv.data.repository.simkl.SimklSyncService
 import com.arflix.tv.util.Constants
 import com.arflix.tv.util.settingsDataStore
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -188,6 +190,8 @@ class DetailsViewModel @Inject constructor(
     private val mediaRepository: MediaRepository,
     private val profileManager: ProfileManager,
     private val traktRepository: TraktRepository,
+    private val simklAuthManager: SimklAuthManager,
+    private val simklSyncService: SimklSyncService,
     private val streamRepository: StreamRepository,
     private val tmdbApi: TmdbApi,
     private val watchHistoryRepository: WatchHistoryRepository,
@@ -468,12 +472,15 @@ class DetailsViewModel @Inject constructor(
                     runCatching { traktRepository.initializeWatchedCache() }
                 }
 
-                // Check if item is watched (for movies, check Trakt; for TV, check if started)
+                // Check if item is watched (union of Trakt and Simkl)
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 val isWatched = if (mediaType == MediaType.MOVIE) {
-                    traktRepository.isMovieWatched(mediaId)
+                    traktRepository.isMovieWatched(mediaId) ||
+                        (simklConnected && runCatching { simklSyncService.isMovieWatchedFromCache(mediaId) }.getOrDefault(false))
                 } else {
                     // For TV shows, check if any episode is watched
-                    traktRepository.hasWatchedEpisodes(mediaId)
+                    traktRepository.hasWatchedEpisodes(mediaId) ||
+                        (simklConnected && runCatching { simklSyncService.hasWatchedEpisodesFromCache(mediaId) }.getOrDefault(false))
                 }
                 val itemWithWatchedStatus = mergedItem.copy(isWatched = isWatched)
 
@@ -658,10 +665,16 @@ class DetailsViewModel @Inject constructor(
                         val fallbackTargetSeason = initialSeason ?: resumeTarget?.season
                         val fallbackTargetEpisode = initialEpisode ?: resumeTarget?.episode
 
-                        // Decorate episodes with watched status from cache
-                        val watchedKeys = runCatching {
+                        // Decorate episodes with watched status from cache (Trakt + Simkl)
+                        val traktWatchedKeys = runCatching {
                             traktRepository.getWatchedEpisodesForShow(mediaId)
                         }.getOrDefault(emptySet())
+                        val simklWatchedKeys = if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                            runCatching { simklSyncService.getWatchedEpisodesForShow(mediaId) }.getOrDefault(emptySet())
+                        } else {
+                            emptySet()
+                        }
+                        val watchedKeys = traktWatchedKeys + simklWatchedKeys
                         val decoratedEpisodes = if (watchedKeys.isNotEmpty()) {
                             episodes.map { ep ->
                                 val key = "show_tmdb:$mediaId:${ep.seasonNumber}:${ep.episodeNumber}"
@@ -880,10 +893,16 @@ class DetailsViewModel @Inject constructor(
             try {
                 val episodes = mediaRepository.getSeasonEpisodes(currentMediaId, seasonNumber)
                 if (episodes.isNotEmpty()) {
-                    // Decorate episodes with watched status from cache
-                    val watchedKeys = runCatching {
+                    // Decorate episodes with watched status from cache (Trakt + Simkl)
+                    val traktWatchedKeys = runCatching {
                         traktRepository.getWatchedEpisodesForShow(currentMediaId)
                     }.getOrDefault(emptySet())
+                    val simklWatchedKeys = if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                        runCatching { simklSyncService.getWatchedEpisodesForShow(currentMediaId) }.getOrDefault(emptySet())
+                    } else {
+                        emptySet()
+                    }
+                    val watchedKeys = traktWatchedKeys + simklWatchedKeys
                     val decoratedEpisodes = if (watchedKeys.isNotEmpty()) {
                         episodes.map { ep ->
                             val key = "show_tmdb:$currentMediaId:${ep.seasonNumber}:${ep.episodeNumber}"
@@ -927,10 +946,17 @@ class DetailsViewModel @Inject constructor(
             try {
                 if (currentMediaType == MediaType.MOVIE) {
                     val newWatched = !currentItem.isWatched
+                    val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                     if (newWatched) {
                         traktRepository.markMovieWatched(currentMediaId)
+                        if (simklConnected) {
+                            runCatching { simklSyncService.markWatched(MediaType.MOVIE, currentMediaId) }
+                        }
                     } else {
                         traktRepository.markMovieUnwatched(currentMediaId)
+                        if (simklConnected) {
+                            runCatching { simklSyncService.markUnwatched(MediaType.MOVIE, currentMediaId) }
+                        }
                     }
                     _uiState.value = _uiState.value.copy(
                         item = currentItem.copy(isWatched = newWatched),
@@ -949,12 +975,23 @@ class DetailsViewModel @Inject constructor(
                     }
 
                     val episodeWatched = !targetEpisode.isWatched
+                    val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                     if (episodeWatched) {
                         traktRepository.markEpisodeWatched(
                             currentMediaId,
                             targetEpisode.seasonNumber,
                             targetEpisode.episodeNumber
                         )
+                        if (simklConnected) {
+                            runCatching {
+                                simklSyncService.markWatched(
+                                    MediaType.TV,
+                                    currentMediaId,
+                                    targetEpisode.seasonNumber,
+                                    targetEpisode.episodeNumber
+                                )
+                            }
+                        }
                         watchHistoryRepository.removeFromHistory(
                             currentMediaId,
                             targetEpisode.seasonNumber,
@@ -998,6 +1035,16 @@ class DetailsViewModel @Inject constructor(
                             targetEpisode.seasonNumber,
                             targetEpisode.episodeNumber
                         )
+                        if (simklConnected) {
+                            runCatching {
+                                simklSyncService.markUnwatched(
+                                    MediaType.TV,
+                                    currentMediaId,
+                                    targetEpisode.seasonNumber,
+                                    targetEpisode.episodeNumber
+                                )
+                            }
+                        }
                     }
 
                     val updatedEpisodes = _uiState.value.episodes.map { ep ->
@@ -1040,15 +1087,22 @@ class DetailsViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val traktConnected = runCatching { traktRepository.hasTrakt() }.getOrDefault(false)
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 if (newInWatchlist) {
                     if (traktConnected && !traktRepository.addToWatchlist(currentMediaType, currentMediaId)) {
                         throw IllegalStateException("Failed to add to Trakt watchlist")
+                    }
+                    if (simklConnected) {
+                        runCatching { simklSyncService.addToWatchlist(currentMediaType, currentMediaId) }
                     }
                     // Pass the full MediaItem so it appears instantly in watchlist
                     watchlistRepository.addToWatchlist(currentMediaType, currentMediaId, currentItem)
                 } else {
                     if (traktConnected && !traktRepository.removeFromWatchlist(currentMediaType, currentMediaId)) {
                         throw IllegalStateException("Failed to remove from Trakt watchlist")
+                    }
+                    if (simklConnected) {
+                        runCatching { simklSyncService.removeFromWatchlist(currentMediaType, currentMediaId) }
                     }
                     watchlistRepository.removeFromWatchlist(currentMediaType, currentMediaId)
                 }
@@ -1124,11 +1178,13 @@ class DetailsViewModel @Inject constructor(
         val recentSnapshot = watchHistoryRepository.peekRecentPlaybackSnapshot(mediaType, tmdbId)
         val cachedProgress = watchHistoryRepository.peekLatestProgress(mediaType, tmdbId)
         val immediateWatchedKeys = if (mediaType == MediaType.TV) {
-            traktRepository.getWatchedEpisodesFromCache().toMutableSet().apply {
-                if (recentSnapshot?.isWatched == true && recentSnapshot.season != null && recentSnapshot.episode != null) {
-                    add("$prefix${recentSnapshot.season}:${recentSnapshot.episode}")
+            (traktRepository.getWatchedEpisodesFromCache() + simklSyncService.getWatchedEpisodesFromCache())
+                .toMutableSet()
+                .apply {
+                    if (recentSnapshot?.isWatched == true && recentSnapshot.season != null && recentSnapshot.episode != null) {
+                        add("$prefix${recentSnapshot.season}:${recentSnapshot.episode}")
+                    }
                 }
-            }
         } else {
             emptySet()
         }
@@ -1167,9 +1223,13 @@ class DetailsViewModel @Inject constructor(
         }
         val immediateItem = currentState.item?.let { item ->
             val watched = if (mediaType == MediaType.MOVIE) {
-                recentSnapshot?.isWatched == true || traktRepository.getWatchedMoviesFromCache().contains(tmdbId)
+                recentSnapshot?.isWatched == true ||
+                    traktRepository.getWatchedMoviesFromCache().contains(tmdbId) ||
+                    simklSyncService.getWatchedMoviesFromCache().contains(tmdbId)
             } else {
-                immediateWatchedKeys.any { it.startsWith(prefix) } || traktRepository.hasWatchedEpisodes(tmdbId)
+                immediateWatchedKeys.any { it.startsWith(prefix) } ||
+                    traktRepository.hasWatchedEpisodes(tmdbId) ||
+                    simklSyncService.hasWatchedEpisodesFromCache(tmdbId)
             }
             item.copy(isWatched = item.isWatched || watched)
         }
@@ -1236,8 +1296,15 @@ class DetailsViewModel @Inject constructor(
             val (backendWatchedKeys, quickResume) = kotlinx.coroutines.coroutineScope {
                 val watchedDeferred = async {
                     if (mediaType == MediaType.TV) {
-                        runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }
+                        val traktKeys = runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }
                             .getOrDefault(emptySet())
+                        val simklKeys = if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                            runCatching { simklSyncService.getWatchedEpisodesForShow(tmdbId) }
+                                .getOrDefault(emptySet())
+                        } else {
+                            emptySet()
+                        }
+                        traktKeys + simklKeys
                     } else {
                         emptySet()
                     }
@@ -1256,10 +1323,14 @@ class DetailsViewModel @Inject constructor(
 
             val latestForEpisodes = _uiState.value
             val updatedItem = latestForEpisodes.item?.let { currentItem ->
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 val watched = if (mediaType == MediaType.MOVIE) {
-                    recentSnapshot?.isWatched == true || traktRepository.isMovieWatched(tmdbId)
+                    recentSnapshot?.isWatched == true ||
+                        traktRepository.isMovieWatched(tmdbId) ||
+                        (simklConnected && runCatching { simklSyncService.isMovieWatchedFromCache(tmdbId) }.getOrDefault(false))
                 } else {
                     traktRepository.hasWatchedEpisodes(tmdbId) ||
+                        (simklConnected && runCatching { simklSyncService.hasWatchedEpisodesFromCache(tmdbId) }.getOrDefault(false)) ||
                         mergedWatchedKeys.any { it.startsWith(prefix) }
                 }
                 currentItem.copy(isWatched = watched)
@@ -1915,8 +1986,12 @@ class DetailsViewModel @Inject constructor(
     fun markEpisodeWatched(season: Int, episode: Int, watched: Boolean) {
         viewModelScope.launch {
             try {
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 if (watched) {
                     traktRepository.markEpisodeWatched(currentMediaId, season, episode)
+                    if (simklConnected) {
+                        runCatching { simklSyncService.markWatched(MediaType.TV, currentMediaId, season, episode) }
+                    }
                     // Also remove from Supabase watch_history (removes from Continue Watching)
                     watchHistoryRepository.removeFromHistory(currentMediaId, season, episode)
 
@@ -1956,6 +2031,9 @@ class DetailsViewModel @Inject constructor(
                     }
                 } else {
                     traktRepository.markEpisodeUnwatched(currentMediaId, season, episode)
+                    if (simklConnected) {
+                        runCatching { simklSyncService.markUnwatched(MediaType.TV, currentMediaId, season, episode) }
+                    }
                 }
 
                 // Update local state
@@ -2016,9 +2094,14 @@ class DetailsViewModel @Inject constructor(
                 // each making its own Supabase + Trakt network call — taking ~5-12s for a full season.
                 val episodeNumbers = seasonEpisodes.map { it.episodeNumber }
 
-                // 1. Single batch Trakt API call (all episodes in one request)
+                // 1. Single batch Trakt API call (all episodes in one request) + Simkl mirror
                 runCatching {
                     traktRepository.markSeasonWatched(currentMediaId, season, episodeNumbers)
+                }
+                if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching {
+                        simklSyncService.markSeasonWatched(currentMediaId, season, episodeNumbers, watched = true)
+                    }
                 }
 
                 // 2. Remove from watch history FIRST (synchronous), before Supabase writes.
@@ -2144,10 +2227,15 @@ class DetailsViewModel @Inject constructor(
                 // BATCH: Single Trakt API call to remove all episodes, then concurrent Supabase writes
                 val episodeNumbers = seasonEpisodes.map { it.episodeNumber }
 
-                // 1. Single batch Trakt API call to remove from history
+                // 1. Single batch Trakt API call to remove from history + Simkl mirror
                 val batchTraktRemoved = runCatching {
                     traktRepository.removeSeasonFromHistory(currentMediaId, season, episodeNumbers)
                 }.getOrDefault(false)
+                if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching {
+                        simklSyncService.markSeasonWatched(currentMediaId, season, episodeNumbers, watched = false)
+                    }
+                }
 
                 // 2. Concurrent local/Supabase unwatch writes for each episode.
                 // If the batch Trakt removal failed, fall back to per-episode Trakt sync.
@@ -2205,7 +2293,9 @@ class DetailsViewModel @Inject constructor(
      */
     private suspend fun fetchSeasonProgress(tmdbId: Int): SeasonProgressResult {
         return try {
-            val cachedEpisodes = runCatching { traktRepository.getWatchedEpisodesFromCache() }.getOrDefault(emptySet())
+            val cachedEpisodes = runCatching {
+                traktRepository.getWatchedEpisodesFromCache() + simklSyncService.getWatchedEpisodesFromCache()
+            }.getOrDefault(emptySet())
             val cachedCountsBySeason = mutableMapOf<Int, Int>()
             val cachedKeysForShow = cachedEpisodes.filter { it.startsWith("show_tmdb:$tmdbId:") }.toSet()
             for (key in cachedKeysForShow) {
@@ -2217,7 +2307,13 @@ class DetailsViewModel @Inject constructor(
             val watchedKeys = if (cachedKeysForShow.isNotEmpty()) {
                 cachedKeysForShow
             } else {
-                runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                val traktKeys = runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                val simklKeys = if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching { simklSyncService.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                } else {
+                    emptySet()
+                }
+                traktKeys + simklKeys
             }
 
             val tvDetails = tmdbApi.getTvDetails(tmdbId, Constants.TMDB_API_KEY)
@@ -2286,14 +2382,20 @@ class DetailsViewModel @Inject constructor(
             val watchedEpisodeKeys = if (mediaType == MediaType.TV) {
                 val prefix = "show_tmdb:$tmdbId:"
                 val cached = runCatching {
-                    traktRepository.getWatchedEpisodesFromCache()
+                    (traktRepository.getWatchedEpisodesFromCache() + simklSyncService.getWatchedEpisodesFromCache())
                         .filter { it.startsWith(prefix) }
                         .toSet()
                 }.getOrDefault(emptySet())
                 if (cached.isNotEmpty()) {
                     cached
                 } else {
-                    runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                    val traktKeys = runCatching { traktRepository.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                    val simklKeys = if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                        runCatching { simklSyncService.getWatchedEpisodesForShow(tmdbId) }.getOrDefault(emptySet())
+                    } else {
+                        emptySet()
+                    }
+                    traktKeys + simklKeys
                 }
             } else {
                 emptySet()
@@ -2419,7 +2521,9 @@ class DetailsViewModel @Inject constructor(
                 val watchedKey = "show_tmdb:$tmdbId:${entry.season}:${entry.episode}"
                 val isWatched = runCatching {
                     traktRepository.getWatchedEpisodesFromCache().contains(watchedKey) ||
-                        traktRepository.getWatchedEpisodesForShow(tmdbId).contains(watchedKey)
+                        simklSyncService.getWatchedEpisodesFromCache().contains(watchedKey) ||
+                        traktRepository.getWatchedEpisodesForShow(tmdbId).contains(watchedKey) ||
+                        (simklAuthManager.isConnected() && simklSyncService.getWatchedEpisodesForShow(tmdbId).contains(watchedKey))
                 }.getOrDefault(false)
                 if (isWatched) return null
             }

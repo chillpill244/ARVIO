@@ -37,6 +37,7 @@ import com.arflix.tv.util.CrashlyticsProvider
 import com.arflix.tv.util.DeviceType
 import com.arflix.tv.util.SentryCrashReporter
 import com.arflix.tv.util.detectDeviceType
+import com.arflix.tv.worker.SimklSyncWorker
 import com.arflix.tv.worker.TraktSyncWorker
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -279,6 +280,43 @@ class ArflixApplication : Application(), Configuration.Provider, ImageLoaderFact
 
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             TraktSyncWorker.WORK_NAME,
+            ExistingPeriodicWorkPolicy.KEEP,
+            syncRequest
+        )
+    }
+
+    /**
+     * Schedule periodic Simkl data sync (offset from Trakt sync startup delay).
+     */
+    fun scheduleSimklSyncIfNeeded() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val oneTimeRequest = OneTimeWorkRequestBuilder<SimklSyncWorker>()
+            .setConstraints(constraints)
+            .setInitialDelay(3, TimeUnit.MINUTES)
+            .setInputData(
+                workDataOf(SimklSyncWorker.INPUT_SYNC_MODE to SimklSyncWorker.SYNC_MODE_INCREMENTAL)
+            )
+            .addTag(SimklSyncWorker.TAG)
+            .build()
+
+        val syncRequest = PeriodicWorkRequestBuilder<SimklSyncWorker>(
+            SimklSyncWorker.SYNC_INTERVAL_HOURS, TimeUnit.HOURS
+        )
+            .setConstraints(constraints)
+            .addTag(SimklSyncWorker.TAG)
+            .build()
+
+        WorkManager.getInstance(this).enqueueUniqueWork(
+            SimklSyncWorker.WORK_NAME_ON_OPEN,
+            ExistingWorkPolicy.KEEP,
+            oneTimeRequest
+        )
+
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            SimklSyncWorker.WORK_NAME,
             ExistingPeriodicWorkPolicy.KEEP,
             syncRequest
         )

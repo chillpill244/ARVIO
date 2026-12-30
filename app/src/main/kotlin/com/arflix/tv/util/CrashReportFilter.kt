@@ -42,6 +42,7 @@ object CrashReportFilter {
         "iptv load timed out",
         "m3u request failed",
         "incomplete trakt watchlist fetch",
+        "incomplete simkl",
         "http 401",
         "jwt expired",
         "invalid jwt",

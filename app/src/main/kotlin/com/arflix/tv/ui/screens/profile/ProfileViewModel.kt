@@ -12,6 +12,7 @@ import com.arflix.tv.data.repository.TraktRepository
 import com.arflix.tv.data.repository.WatchHistoryRepository
 import com.arflix.tv.data.repository.WatchlistRepository
 import com.arflix.tv.data.repository.IptvRepository
+import com.arflix.tv.data.repository.simkl.SimklSyncService
 import com.arflix.tv.ui.components.ToastType
 import com.arflix.tv.util.PinUtil
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -58,6 +59,7 @@ class ProfileViewModel @Inject constructor(
     private val profileRepository: ProfileRepository,
     private val profileManager: ProfileManager,
     private val traktRepository: TraktRepository,
+    private val simklSyncService: SimklSyncService,
     private val watchHistoryRepository: WatchHistoryRepository,
     private val watchlistRepository: WatchlistRepository,
     private val iptvRepository: IptvRepository,
@@ -141,6 +143,7 @@ class ProfileViewModel @Inject constructor(
                     // touch devices during the profile tap transition.
                     if (!isSameProfile) {
                         traktRepository.clearAllProfileCaches()
+                        simklSyncService.clearProfileCaches()
                         watchHistoryRepository.clearProfileCaches()
                         watchlistRepository.clearWatchlistCache()
                         iptvRepository.invalidateCache()
@@ -216,6 +219,7 @@ class ProfileViewModel @Inject constructor(
     fun switchProfile() {
         // Clear all caches when leaving a profile to prevent data leakage
         traktRepository.clearAllProfileCaches()
+        simklSyncService.clearProfileCaches()
         watchHistoryRepository.clearProfileCaches()
         watchlistRepository.clearWatchlistCache()
         iptvRepository.invalidateCache()

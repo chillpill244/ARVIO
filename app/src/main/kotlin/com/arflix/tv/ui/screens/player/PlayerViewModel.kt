@@ -16,6 +16,9 @@ import com.arflix.tv.data.repository.MediaRepository
 import com.arflix.tv.data.repository.HomeServerRepository
 import com.arflix.tv.data.repository.PlaybackPriorityController
 import com.arflix.tv.data.repository.PlaybackTelemetryRepository
+import com.arflix.tv.data.repository.simkl.SimklAuthManager
+import com.arflix.tv.data.repository.simkl.SimklScrobbler
+import com.arflix.tv.data.repository.simkl.SimklSyncService
 import com.arflix.tv.data.repository.ProfileManager
 import com.arflix.tv.data.repository.SkipInterval
 import com.arflix.tv.data.repository.SkipIntroRepository
@@ -175,7 +178,10 @@ class PlayerViewModel @Inject constructor(
     private val skipIntroRepository: SkipIntroRepository,
     private val playbackTelemetryRepository: PlaybackTelemetryRepository,
     private val downloadsRepository: DownloadsRepository,
-    private val playbackPriorityController: PlaybackPriorityController
+    private val playbackPriorityController: PlaybackPriorityController,
+    private val simklAuthManager: SimklAuthManager,
+    private val simklScrobbler: SimklScrobbler,
+    private val simklSyncService: SimklSyncService
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -2695,6 +2701,17 @@ class PlayerViewModel @Inject constructor(
                 } catch (e: Exception) {
                     // Scrobble start failed
                 }
+                if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching {
+                        simklScrobbler.scrobbleStart(
+                            mediaType = snapshotMediaType,
+                            tmdbId = snapshotMediaId,
+                            progress = progressPercent.toFloat(),
+                            season = snapshotSeason,
+                            episode = snapshotEpisode
+                        )
+                    }
+                }
                 lastScrobbleTime = currentTime
             } else if (!isPlaying && lastIsPlaying) {
                 try {
@@ -2707,6 +2724,17 @@ class PlayerViewModel @Inject constructor(
                     )
                 } catch (e: Exception) {
                     // Scrobble pause immediate failed
+                }
+                if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching {
+                        simklScrobbler.scrobblePause(
+                            mediaType = snapshotMediaType,
+                            tmdbId = snapshotMediaId,
+                            progress = progressPercent.toFloat(),
+                            season = snapshotSeason,
+                            episode = snapshotEpisode
+                        )
+                    }
                 }
                 lastScrobbleTime = currentTime
             } else if (isPlaying && currentTime - lastScrobbleTime >= SCROBBLE_UPDATE_INTERVAL_MS) {
@@ -2821,6 +2849,23 @@ class PlayerViewModel @Inject constructor(
                         } else if (snapshotMediaType == MediaType.MOVIE) {
                             traktRepository.markMovieWatched(snapshotMediaId)
                         }
+                    }
+                }
+                if (runCatching { simklAuthManager.isConnected() }.getOrDefault(false)) {
+                    runCatching {
+                        simklScrobbler.scrobbleStop(
+                            mediaType = snapshotMediaType,
+                            tmdbId = snapshotMediaId,
+                            progress = if (playbackState == Player.STATE_ENDED) 100f else progressPercent.toFloat(),
+                            season = snapshotSeason,
+                            episode = snapshotEpisode
+                        )
+                        simklSyncService.markWatched(
+                            mediaType = snapshotMediaType,
+                            tmdbId = snapshotMediaId,
+                            season = snapshotSeason,
+                            episode = snapshotEpisode
+                        )
                     }
                 }
                 try {

@@ -9,6 +9,8 @@ import com.arflix.tv.data.repository.CloudSyncRepository
 import com.arflix.tv.data.repository.MediaRepository
 import com.arflix.tv.data.repository.TraktRepository
 import com.arflix.tv.data.repository.WatchlistRepository
+import com.arflix.tv.data.repository.simkl.SimklAuthManager
+import com.arflix.tv.data.repository.simkl.SimklSyncService
 import com.arflix.tv.util.AppLogger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,7 +40,9 @@ class WatchlistViewModel @Inject constructor(
     private val watchlistRepository: WatchlistRepository,
     private val cloudSyncRepository: CloudSyncRepository,
     private val traktRepository: TraktRepository,
-    private val mediaRepository: MediaRepository
+    private val mediaRepository: MediaRepository,
+    private val simklAuthManager: SimklAuthManager,
+    private val simklSyncService: SimklSyncService
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(WatchlistUiState())
     val uiState: StateFlow<WatchlistUiState> = _uiState.asStateFlow()
@@ -139,13 +143,31 @@ class WatchlistViewModel @Inject constructor(
             }
 
             // Trakt must win over stale local cache when the profile is connected.
+            // Also merge Simkl plan-to-watch items when Simkl is connected.
             try {
                 val syncedFromTrakt = syncTraktWatchlistSuspend()
-                if (!syncedFromTrakt && !traktConnected) {
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
+                val simklItems = if (simklConnected) {
+                    runCatching { simklSyncService.getWatchlistItems() }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                if (!syncedFromTrakt && !traktConnected && !simklConnected) {
                     val items = watchlistRepository.getWatchlistItems().watchlistDisplayOrder()
                     _uiState.value = items.toSplitState(isLoading = false)
-                } else if (!syncedFromTrakt) {
+                } else if (!syncedFromTrakt && traktConnected && simklItems.isEmpty()) {
                     showLocalWatchlistOrError("Failed to load Trakt watchlist")
+                } else if (simklItems.isNotEmpty()) {
+                    val existing = if (syncedFromTrakt || !traktConnected) {
+                        watchlistRepository.getWatchlistItems()
+                    } else {
+                        emptyList()
+                    }
+                    val merged = (existing + simklItems)
+                        .distinctBy { "${it.mediaType}:${it.id}" }
+                        .watchlistDisplayOrder()
+                    _uiState.value = merged.toSplitState(isLoading = false)
+                    fetchLogos(merged)
                 }
             } catch (e: Exception) {
                 AppLogger.recordException(
@@ -175,11 +197,24 @@ class WatchlistViewModel @Inject constructor(
             try {
                 val syncedFromTrakt = syncTraktWatchlistSuspend()
                 val traktConnected = runCatching { traktRepository.hasTrakt() }.getOrDefault(false)
-                if (!syncedFromTrakt && !traktConnected) {
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
+                val simklItems = if (simklConnected) {
+                    runCatching { simklSyncService.getWatchlistItems() }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                if (!syncedFromTrakt && !traktConnected && !simklConnected) {
                     val items = watchlistRepository.refreshWatchlistItems().watchlistDisplayOrder()
                     _uiState.value = items.toSplitState(isLoading = false)
-                } else if (!syncedFromTrakt) {
+                } else if (!syncedFromTrakt && traktConnected && simklItems.isEmpty()) {
                     showLocalWatchlistOrError("Failed to load Trakt watchlist")
+                } else if (simklItems.isNotEmpty()) {
+                    val existing = watchlistRepository.getWatchlistItems()
+                    val merged = (existing + simklItems)
+                        .distinctBy { "${it.mediaType}:${it.id}" }
+                        .watchlistDisplayOrder()
+                    _uiState.value = merged.toSplitState(isLoading = false)
+                    fetchLogos(merged)
                 }
             } catch (e: Exception) {
                 AppLogger.recordException(
@@ -209,8 +244,12 @@ class WatchlistViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val traktConnected = runCatching { traktRepository.hasTrakt() }.getOrDefault(false)
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 if (traktConnected && !traktRepository.removeFromWatchlist(item.mediaType, item.id)) {
                     throw IllegalStateException("Failed to remove from Trakt watchlist")
+                }
+                if (simklConnected) {
+                    runCatching { simklSyncService.removeFromWatchlist(item.mediaType, item.id) }
                 }
 
                 watchlistRepository.removeFromWatchlist(item.mediaType, item.id)

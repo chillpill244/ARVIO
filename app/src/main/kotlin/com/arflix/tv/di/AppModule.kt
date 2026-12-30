@@ -52,6 +52,27 @@ object AppModule {
             .build()
             .create(TraktApi::class.java)
     }
+
+    @Provides
+    @Singleton
+    fun provideSimklApi(okHttpClient: OkHttpClient): com.arflix.tv.data.api.SimklApi {
+        val simklClient = okHttpClient.newBuilder()
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code == 412) {
+                    com.arflix.tv.util.AppLogger.e("SimklApi", "HTTP 412 Precondition Failed from Simkl. Check SIMKL_CLIENT_ID.")
+                }
+                response
+            }
+            .addInterceptor(com.arflix.tv.network.sharedSimklRateLimiter)
+            .build()
+        return Retrofit.Builder()
+            .baseUrl(Constants.SIMKL_BASE_URL)
+            .client(simklClient)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(com.arflix.tv.data.api.SimklApi::class.java)
+    }
     
     @Provides
     @Singleton

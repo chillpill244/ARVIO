@@ -145,6 +145,9 @@ class MainActivity : ComponentActivity() {
     lateinit var traktRepository: Lazy<TraktRepository>
 
     @Inject
+    lateinit var simklSyncService: Lazy<com.arflix.tv.data.repository.simkl.SimklSyncService>
+
+    @Inject
     lateinit var profileManager: Lazy<ProfileManager>
 
     @Inject
@@ -335,6 +338,7 @@ class MainActivity : ComponentActivity() {
                         authRepository = authRepository.get(),
                         profileRepository = profileRepository.get(),
                         traktRepository = traktRepository.get(),
+                        simklSyncService = simklSyncService.get(),
                         profileManager = profileManager.get(),
                         watchHistoryRepository = watchHistoryRepository.get(),
                         watchlistRepository = watchlistRepository.get(),
@@ -369,6 +373,7 @@ class MainActivity : ComponentActivity() {
                 authRepository.get().checkAuthState()
             }
             ArflixApplication.instance.scheduleTraktSyncIfNeeded()
+            ArflixApplication.instance.scheduleSimklSyncIfNeeded()
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 val repo = iptvRepository.get()
                 runCatching { repo.warmupFromCacheOnly() }
@@ -525,6 +530,7 @@ fun ArflixApp(
     authRepository: AuthRepository,
     profileRepository: ProfileRepository,
     traktRepository: TraktRepository,
+    simklSyncService: com.arflix.tv.data.repository.simkl.SimklSyncService,
     profileManager: ProfileManager,
     watchHistoryRepository: WatchHistoryRepository,
     watchlistRepository: WatchlistRepository,
@@ -671,6 +677,7 @@ fun ArflixApp(
                 onSwitchProfile = {
                     appCoroutineScope.launch {
                         traktRepository.clearAllProfileCaches()
+                        simklSyncService.clearProfileCaches()
                         watchHistoryRepository.clearProfileCaches()
                         watchlistRepository.clearWatchlistCache()
                         iptvRepository.invalidateCache()

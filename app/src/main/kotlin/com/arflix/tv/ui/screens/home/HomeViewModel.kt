@@ -122,6 +122,8 @@ class HomeViewModel @Inject constructor(
     private val streamRepository: StreamRepository,
     private val traktRepository: TraktRepository,
     private val traktSyncService: TraktSyncService,
+    private val simklAuthManager: com.arflix.tv.data.repository.simkl.SimklAuthManager,
+    private val simklSyncService: com.arflix.tv.data.repository.simkl.SimklSyncService,
     private val iptvRepository: IptvRepository,
     private val homeServerRepository: HomeServerRepository,
     private val watchHistoryRepository: WatchHistoryRepository,
@@ -1519,6 +1521,13 @@ class HomeViewModel @Inject constructor(
                 }
             }
         }
+        viewModelScope.launch {
+            simklSyncService.syncEvents.collect { status ->
+                if (status == com.arflix.tv.data.repository.SyncStatus.COMPLETED) {
+                    refreshContinueWatchingOnly(force = true)
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             delay(if (isLowRamDevice) 8 * 60_000L else 6 * 60_000L)
             // Warm IPTV channels + EPG in background after startup settles.
@@ -2876,44 +2885,55 @@ class HomeViewModel @Inject constructor(
 
     private suspend fun resolveContinueWatchingItems(forceFresh: Boolean): List<ContinueWatchingItem> {
         val isTraktAuthenticated = runCatching { traktRepository.isAuthenticated.first() }.getOrDefault(false)
+        val isSimklAuthenticated = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
         // Debug: write CW state to a file we can pull via adb
-        val items: List<ContinueWatchingItem> = if (isTraktAuthenticated) {
-            // When connected to Trakt, use ONLY Trakt as the source of truth for
-            // Continue Watching. The previous code merged local/history items which
-            // polluted the CW row with shows not on the user's Trakt — e.g., items
-            // watched before connecting Trakt, or items from ARVIO Cloud watch_history
-            // that Trakt doesn't know about. Trakt users expect CW to match exactly
-            // what Trakt shows as "Up Next."
-            val traktItems = if (forceFresh) {
-                runCatching { traktRepository.getContinueWatching(forceRefresh = true) }.getOrDefault(emptyList())
+        val items: List<ContinueWatchingItem> = if (isTraktAuthenticated || isSimklAuthenticated) {
+            // Merge Trakt and/or Simkl CW sources (latest updatedAtMs wins per show/movie).
+            val traktItems = if (isTraktAuthenticated) {
+                if (forceFresh) {
+                    runCatching { traktRepository.getContinueWatching(forceRefresh = true) }.getOrDefault(emptyList())
+                } else {
+                    val cached = traktRepository.getCachedContinueWatching()
+                    if (cached.isNotEmpty()) cached else runCatching { traktRepository.getContinueWatching() }.getOrDefault(emptyList())
+                }
             } else {
-                val cached = traktRepository.getCachedContinueWatching()
-                if (cached.isNotEmpty()) cached else runCatching { traktRepository.getContinueWatching() }.getOrDefault(emptyList())
+                emptyList()
             }
+            val simklItems = if (isSimklAuthenticated) {
+                if (forceFresh) {
+                    runCatching { simklSyncService.getContinueWatching(forceRefresh = true) }.getOrDefault(emptyList())
+                } else {
+                    val cached = simklSyncService.getCachedContinueWatching()
+                    if (cached.isNotEmpty()) cached else runCatching { simklSyncService.getContinueWatching(forceRefresh = false) }.getOrDefault(emptyList())
+                }
+            } else {
+                emptyList()
+            }
+            val remoteMerged = (traktItems + simklItems)
+                .groupBy { "${it.mediaType}:${it.id}" }
+                .values
+                .map { group -> group.maxByOrNull { it.updatedAtMs } ?: group.first() }
 
-            // Enrich Trakt items with local resume position data where available.
-            // This preserves exact playback position (e.g., "resume at 32:15") which
-            // Trakt's progress API doesn't provide — it only gives episode-level progress.
+            // Enrich remote items with local resume position data where available.
             val localItems = runCatching { traktRepository.getLocalContinueWatching() }.getOrDefault(emptyList())
             val historyItems = loadContinueWatchingFromHistory()
             val localByKey = (localItems + historyItems).associateBy { "${it.mediaType}:${it.id}" }
 
-            traktItems.map { traktItem ->
-                val key = "${traktItem.mediaType}:${traktItem.id}"
+            remoteMerged.map { remoteItem ->
+                val key = "${remoteItem.mediaType}:${remoteItem.id}"
                 val local = localByKey[key]
-                if (local != null && local.season == traktItem.season && local.episode == traktItem.episode) {
-                    // Same episode — enrich with local resume position
-                    traktItem.copy(
-                        resumePositionSeconds = maxOf(traktItem.resumePositionSeconds, local.resumePositionSeconds),
-                        durationSeconds = maxOf(traktItem.durationSeconds, local.durationSeconds),
-                        episodeTitle = traktItem.episodeTitle ?: local.episodeTitle,
-                        backdropPath = traktItem.backdropPath ?: local.backdropPath,
-                        posterPath = traktItem.posterPath ?: local.posterPath,
-                        totalEpisodes = if (traktItem.totalEpisodes > 0) traktItem.totalEpisodes else local.totalEpisodes,
-                        watchedEpisodes = if (traktItem.watchedEpisodes > 0) traktItem.watchedEpisodes else local.watchedEpisodes
+                if (local != null && local.season == remoteItem.season && local.episode == remoteItem.episode) {
+                    remoteItem.copy(
+                        resumePositionSeconds = maxOf(remoteItem.resumePositionSeconds, local.resumePositionSeconds),
+                        durationSeconds = maxOf(remoteItem.durationSeconds, local.durationSeconds),
+                        episodeTitle = remoteItem.episodeTitle ?: local.episodeTitle,
+                        backdropPath = remoteItem.backdropPath ?: local.backdropPath,
+                        posterPath = remoteItem.posterPath ?: local.posterPath,
+                        totalEpisodes = if (remoteItem.totalEpisodes > 0) remoteItem.totalEpisodes else local.totalEpisodes,
+                        watchedEpisodes = if (remoteItem.watchedEpisodes > 0) remoteItem.watchedEpisodes else local.watchedEpisodes
                     )
                 } else {
-                    traktItem
+                    remoteItem
                 }
             }
         } else {
@@ -2950,7 +2970,7 @@ class HomeViewModel @Inject constructor(
             // was dropping. For non-Trakt items, keep the 1..99 filter to avoid
             // showing completed (100%) or never-started (0%) items.
             .filter { item ->
-                if (isTraktAuthenticated) true else item.progress in 1..99
+                if (isTraktAuthenticated || isSimklAuthenticated) true else item.progress in 1..99
             }
             .take(Constants.MAX_CONTINUE_WATCHING)
     }
@@ -3355,13 +3375,15 @@ class HomeViewModel @Inject constructor(
             }
             try {
                 val isAuth = traktRepository.isAuthenticated.first()
-                if (!isAuth) return@launch
+                val isSimklAuth = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
+                if (!isAuth && !isSimklAuth) return@launch
 
-                traktRepository.initializeWatchedCache()
+                if (isAuth) traktRepository.initializeWatchedCache()
                 val categories = _uiState.value.categories
                 if (categories.isEmpty()) return@launch
 
-                val watchedMovies = traktRepository.getWatchedMoviesFromCache()
+                val watchedMovies = traktRepository.getWatchedMoviesFromCache() +
+                    simklSyncService.getWatchedMoviesFromCache()
 
                 // Performance: Build show watched map only for unique TV shows
                 val showWatched = mutableMapOf<Int, Boolean>()
@@ -3370,7 +3392,8 @@ class HomeViewModel @Inject constructor(
                     if (category.id == "continue_watching") continue
                     for (item in category.items) {
                         if (item.mediaType == MediaType.TV && seenShows.add(item.id)) {
-                            showWatched[item.id] = traktRepository.hasWatchedEpisodes(item.id)
+                            showWatched[item.id] = traktRepository.hasWatchedEpisodes(item.id) ||
+                                simklSyncService.hasWatchedEpisodesFromCache(item.id)
                         }
                     }
                 }
@@ -3879,14 +3902,21 @@ class HomeViewModel @Inject constructor(
             try {
                 val isInWatchlist = watchlistRepository.isInWatchlist(item.mediaType, item.id)
                 val traktConnected = runCatching { traktRepository.hasTrakt() }.getOrDefault(false)
+                val simklConnected = runCatching { simklAuthManager.isConnected() }.getOrDefault(false)
                 if (isInWatchlist) {
                     if (traktConnected && !traktRepository.removeFromWatchlist(item.mediaType, item.id)) {
                         throw IllegalStateException("Failed to remove from Trakt watchlist")
+                    }
+                    if (simklConnected) {
+                        runCatching { simklSyncService.removeFromWatchlist(item.mediaType, item.id) }
                     }
                     watchlistRepository.removeFromWatchlist(item.mediaType, item.id)
                 } else {
                     if (traktConnected && !traktRepository.addToWatchlist(item.mediaType, item.id)) {
                         throw IllegalStateException("Failed to add to Trakt watchlist")
+                    }
+                    if (simklConnected) {
+                        runCatching { simklSyncService.addToWatchlist(item.mediaType, item.id) }
                     }
                     watchlistRepository.addToWatchlist(item.mediaType, item.id, item)
                 }

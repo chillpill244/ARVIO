@@ -26,6 +26,7 @@ object Constants {
     // API base URLs.
     const val TMDB_BASE_URL = "https://api.themoviedb.org/3/"
     const val TRAKT_API_URL = "https://api.trakt.tv/"
+    const val SIMKL_BASE_URL = "https://api.simkl.com/"
 
     private fun usableSecret(value: String): String =
         value.takeUnless { candidate ->
@@ -38,6 +39,8 @@ object Constants {
     val TRAKT_CLIENT_ID: String get() = usableSecret(BuildConfig.TRAKT_CLIENT_ID)
     val TRAKT_CLIENT_SECRET: String
         get() = usableSecret(BuildConfig.TRAKT_CLIENT_SECRET)
+    val SIMKL_CLIENT_ID: String get() = usableSecret(BuildConfig.SIMKL_CLIENT_ID)
+    val SIMKL_CLIENT_SECRET: String get() = usableSecret(BuildConfig.SIMKL_CLIENT_SECRET)
     val MDBLIST_API_KEY: String get() = usableSecret(BuildConfig.MDBLIST_API_KEY)
 
     // Image URLs - tuned for TV quality with smooth scrolling/perf.

@@ -407,7 +407,7 @@ fun SettingsScreen(
             "home_server" -> uiState.homeServerConnections.size + 3
             "catalogs" -> uiState.catalogs.size // Add + rows
             "stremio" -> stremioAddons.size // rows + add button
-            "accounts" -> 4 // Cloud + Trakt + Force Sync + App Update
+            "accounts" -> 4 // Cloud + Trakt + Simkl + App Update
             else -> 0
         }
     }
@@ -652,6 +652,7 @@ fun SettingsScreen(
         uiState.showCloudEmailPasswordDialog ||
         */
         uiState.traktCode != null ||
+        uiState.simklPin != null ||
         uiState.plexHomeServerAuth != null ||
         uiState.showAppUpdateDialog ||
         uiState.showUnknownSourcesDialog
@@ -1036,7 +1037,13 @@ fun SettingsScreen(
                                                     }
                                                 }
                                                 2 -> {
-                                                    viewModel.forceCloudSyncNow()
+                                                    if (uiState.isSimklAuthenticated) {
+                                                        viewModel.disconnectSimkl()
+                                                    } else if (uiState.isSimklPolling) {
+                                                        viewModel.cancelSimklAuth()
+                                                    } else {
+                                                        viewModel.startSimklAuth()
+                                                    }
                                                 }
                                                 3 -> {
                                                     if (uiState.updateStatus is com.arflix.tv.updater.UpdateStatus.ReadyToInstall) {
@@ -1497,6 +1504,12 @@ fun SettingsScreen(
                             traktUrl = uiState.traktCode?.verificationUrl,
                             isTraktAuthStarting = uiState.isTraktAuthStarting,
                             isTraktPolling = uiState.isTraktPolling,
+                            isSimklAuthenticated = uiState.isSimklAuthenticated,
+                            simklCode = uiState.simklPin?.userCode,
+                            simklUrl = uiState.simklPin?.verificationUrl,
+                            simklUsername = uiState.simklUsername,
+                            isSimklAuthStarting = uiState.isSimklAuthStarting,
+                            isSimklPolling = uiState.isSimklPolling,
                             isForceCloudSyncing = uiState.isForceCloudSyncing,
                             isSelfUpdateSupported = uiState.isSelfUpdateSupported,
                             updateStatus = uiState.updateStatus,
@@ -1512,6 +1525,9 @@ fun SettingsScreen(
                             onConnectTrakt = { viewModel.startTraktAuth() },
                             onCancelTrakt = { viewModel.cancelTraktAuth() },
                             onDisconnectTrakt = { viewModel.disconnectTrakt() },
+                            onConnectSimkl = { viewModel.startSimklAuth() },
+                            onCancelSimkl = { viewModel.cancelSimklAuth() },
+                            onDisconnectSimkl = { viewModel.disconnectSimkl() },
                             onForceCloudSync = { viewModel.forceCloudSyncNow() },
                             onSwitchProfile = onSwitchProfile,
                             onCheckUpdates = { viewModel.checkForAppUpdates(force = true, showNoUpdateFeedback = true) },
@@ -1937,6 +1953,17 @@ fun SettingsScreen(
                 verificationUrl = traktCode.verificationUrl,
                 userCode = traktCode.userCode,
                 onDismiss = { viewModel.cancelTraktAuth() }
+            )
+        }
+
+        uiState.simklPin?.let { simklPin ->
+            TraktActivationModal(
+                title = "Connect Simkl",
+                instruction = "Go to ${simklPin.verificationUrl} and enter this code",
+                verificationUrl = simklPin.verificationUrl,
+                userCode = simklPin.userCode,
+                onOpenUrl = { openExternalUrl(context, simklPin.verificationUrl) },
+                onDismiss = { viewModel.cancelSimklAuth() }
             )
         }
 
@@ -3403,6 +3430,14 @@ private fun MobileSettingsMainPage(
                     onClick = { if (uiState.isTraktAuthenticated) viewModel.disconnectTrakt() else viewModel.startTraktAuth() }
                 )
                 MobileSettingsRow(
+                    icon = Icons.Default.Movie,
+                    title = "Simkl Account",
+                    subtitle = uiState.simklUsername.orEmpty(),
+                    value = if (uiState.isSimklAuthenticated) "Disconnect" else "Connect",
+                    isFocused = false,
+                    onClick = { if (uiState.isSimklAuthenticated) viewModel.disconnectSimkl() else viewModel.startSimklAuth() }
+                )
+                MobileSettingsRow(
                     icon = Icons.Default.SystemUpdate,
                     title = stringResource(R.string.app_version),
                     subtitle = "V${BuildConfig.VERSION_NAME}",
@@ -4365,7 +4400,7 @@ private fun tvSettingsSectionDescription(section: String): String {
         "home_server" -> "Connect personal media servers and use their libraries as sources."
         "catalogs" -> "Discover, rename, order and remove home rows and list catalogs."
         "stremio" -> "Manage third-party addons used for catalog and source discovery."
-        "accounts" -> "Cloud sync, Trakt connection, app updates and account controls."
+        "accounts" -> "Cloud sync, Trakt and Simkl connections, app updates and account controls."
         else -> "Configure MUVIO for this profile."
     }
 }
@@ -4412,7 +4447,7 @@ private fun tvSettingsSectionPills(
         "accounts" -> listOf(
             if (uiState.isLoggedIn) "Cloud connected" else "Cloud off",
             if (uiState.isTraktAuthenticated) "Trakt connected" else "Trakt off",
-            if (uiState.isForceCloudSyncing) "Syncing" else "Ready"
+            if (uiState.isSimklAuthenticated) "Simkl connected" else "Simkl off"
         )
         else -> emptyList()
     }
@@ -4475,6 +4510,7 @@ private fun tvSettingsPanelFacts(
         "accounts" -> listOf(
             "Cloud" to if (uiState.isLoggedIn) "Connected" else "Disconnected",
             "Trakt" to if (uiState.isTraktAuthenticated) "Connected" else "Disconnected",
+            "Simkl" to if (uiState.isSimklAuthenticated) "Connected" else "Disconnected",
             "Updates" to if (uiState.isSelfUpdateSupported) "Available" else "Play build"
         )
         else -> emptyList()
@@ -4526,7 +4562,7 @@ private fun tvSettingsFocusedHelp(section: String, focusedIndex: Int): TvSetting
         "accounts" -> when (focusedIndex) {
             0 -> TvSettingsHelp("Cloud account", "Connect or disconnect MUVIO cloud sync.")
             1 -> TvSettingsHelp("Trakt", "Connect or disconnect Trakt watch history and lists.")
-            2 -> TvSettingsHelp("Force cloud sync", "Push/pull the latest synced profile data now.")
+            2 -> TvSettingsHelp("Simkl", "Connect or disconnect Simkl watch history, progress and watchlist.")
             3 -> TvSettingsHelp("App updates", "Check for sideload app updates or install a downloaded update.")
             else -> TvSettingsHelp("Account data", "Open account and data deletion information.")
         }
@@ -7253,6 +7289,12 @@ private fun AccountsSettings(
     traktUrl: String?,
     isTraktAuthStarting: Boolean,
     isTraktPolling: Boolean,
+    isSimklAuthenticated: Boolean,
+    simklCode: String?,
+    simklUrl: String?,
+    simklUsername: String?,
+    isSimklAuthStarting: Boolean,
+    isSimklPolling: Boolean,
     isForceCloudSyncing: Boolean,
     isSelfUpdateSupported: Boolean,
     updateStatus: com.arflix.tv.updater.UpdateStatus,
@@ -7262,6 +7304,9 @@ private fun AccountsSettings(
     onConnectTrakt: () -> Unit,
     onCancelTrakt: () -> Unit,
     onDisconnectTrakt: () -> Unit,
+    onConnectSimkl: () -> Unit,
+    onCancelSimkl: () -> Unit,
+    onDisconnectSimkl: () -> Unit,
     onForceCloudSync: () -> Unit,
     onSwitchProfile: () -> Unit,
     onCheckUpdates: () -> Unit,
@@ -7311,6 +7356,27 @@ private fun AccountsSettings(
             onDisconnect = onDisconnectTrakt,
             modifier = Modifier.settingsFocusSlot(1),
             expirationText = null  // Don't show expiration - Trakt tokens auto-refresh
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Simkl
+        AccountRow(
+            name = "Simkl",
+            description = if (isSimklAuthenticated && !simklUsername.isNullOrBlank()) {
+                "Connected as $simklUsername"
+            } else {
+                "Sync watch history, progress, and watchlist"
+            },
+            isConnected = isSimklAuthenticated,
+            isWorking = isSimklAuthStarting || isSimklPolling,
+            authCode = simklCode,
+            authUrl = simklUrl,
+            isFocused = focusedIndex == 2,
+            onConnect = { if (isSimklPolling) onCancelSimkl() else onConnectSimkl() },
+            onDisconnect = onDisconnectSimkl,
+            modifier = Modifier.settingsFocusSlot(2),
+            expirationText = null
         )
 
         Spacer(modifier = Modifier.height(16.dp))
