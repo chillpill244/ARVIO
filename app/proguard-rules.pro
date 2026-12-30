@@ -195,9 +195,16 @@
 -dontwarn kotlin.reflect.jvm.internal.**
 
 # Retrofit needs generic signatures on service methods such as
-# Response<List<TraktWatchlistItem>>. Keep these after all other attribute
-# rules so release minification cannot strip them and break live Trakt sync.
+# Response<List<TraktWatchlistItem>> and Response<SimklOAuth2TokenResponse>.
+# Retrofit 2.9.0 + R8 full mode requires keeping Continuation, Response,
+# and generic parameter signatures so Response<T> isn't erased to raw Response.
 -keepattributes Signature,*Annotation*,InnerClasses,EnclosingMethod,Exceptions,SourceFile,LineNumberTable
+-keep class retrofit2.Response { *; }
+-keep interface retrofit2.Call { *; }
+-keep class kotlin.coroutines.Continuation { *; }
+-keep class com.arflix.tv.data.api.SimklOAuth2TokenResponse { *; }
+-keep class com.arflix.tv.data.api.SimklScrobbleResponse { *; }
+-keep class com.arflix.tv.data.api.SimklOAuth2DeviceResponse { *; }
 
 # ============================================
 # App-specific keeps

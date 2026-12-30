@@ -3030,6 +3030,12 @@ private fun TraktActivationModal(
     val qrContainerSize = if (isMobile) 0.dp else 172.dp
     val qrBitmapSizePx = if (isMobile) 0 else 512
     val clipboardManager = LocalClipboardManager.current
+    val accentBtnBg = resolveAccentColor(fallback = Pink)
+    val accentBtnFg = if ((0.299f * accentBtnBg.red + 0.587f * accentBtnBg.green + 0.114f * accentBtnBg.blue) > 0.5f) {
+        Color.Black
+    } else {
+        Color.White
+    }
 
     LaunchedEffect(userCode) {
         focusRequester.requestFocus()
@@ -3129,7 +3135,7 @@ private fun TraktActivationModal(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Pink, RoundedCornerShape(10.dp))
+                            .background(accentBtnBg, RoundedCornerShape(10.dp))
                             .clickable { onOpenUrl() }
                             .padding(vertical = 13.dp, horizontal = 18.dp),
                         contentAlignment = Alignment.Center
@@ -3137,7 +3143,7 @@ private fun TraktActivationModal(
                         Text(
                             text = "Open auth page",
                             style = ArflixTypography.button,
-                            color = Color.White
+                            color = accentBtnFg
                         )
                     }
 
@@ -3165,7 +3171,7 @@ private fun TraktActivationModal(
                 Box(
                     modifier = Modifier
                         .background(
-                            if (isMobile && onOpenUrl != null) Color.White.copy(alpha = 0.08f) else Pink,
+                            if (isMobile && onOpenUrl != null) Color.White.copy(alpha = 0.08f) else accentBtnBg,
                             RoundedCornerShape(10.dp)
                         )
                         .then(if (isMobile && onOpenUrl != null) Modifier.fillMaxWidth() else Modifier)
@@ -3176,7 +3182,7 @@ private fun TraktActivationModal(
                     Text(
                         text = "Cancel",
                         style = ArflixTypography.button,
-                        color = Color.White
+                        color = if (isMobile && onOpenUrl != null) Color.White else accentBtnFg
                     )
                 }
             }
