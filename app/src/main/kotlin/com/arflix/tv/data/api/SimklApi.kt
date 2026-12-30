@@ -6,6 +6,8 @@ import com.google.gson.annotations.SerializedName
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.Field
+import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.HTTP
@@ -15,7 +17,40 @@ import retrofit2.http.Query
 
 interface SimklApi {
 
-    // ========== Authentication (PIN / Device flow) ==========
+    // ========== Authentication (OAuth 2.0 Device Flow + legacy PIN) ==========
+
+    @FormUrlEncoded
+    @POST("oauth2/device")
+    suspend fun requestDeviceCode(
+        @Field("client_id") clientId: String,
+        @Field("scope") scope: String,
+        @Field("code_challenge") codeChallenge: String,
+        @Field("code_challenge_method") codeChallengeMethod: String = "S256"
+    ): SimklOAuth2DeviceResponse
+
+    @FormUrlEncoded
+    @POST("oauth2/token")
+    suspend fun pollOAuth2Token(
+        @Field("client_id") clientId: String,
+        @Field("grant_type") grantType: String,
+        @Field("device_code") deviceCode: String,
+        @Field("code_verifier") codeVerifier: String
+    ): Response<SimklOAuth2TokenResponse>
+
+    @FormUrlEncoded
+    @POST("oauth2/token")
+    suspend fun refreshOAuth2Token(
+        @Field("client_id") clientId: String,
+        @Field("grant_type") grantType: String = "refresh_token",
+        @Field("refresh_token") refreshToken: String
+    ): Response<SimklOAuth2TokenResponse>
+
+    @FormUrlEncoded
+    @POST("oauth2/revoke")
+    suspend fun revokeOAuth2Token(
+        @Field("client_id") clientId: String,
+        @Field("token") token: String
+    ): Response<ResponseBody>
 
     @GET("oauth/pin")
     suspend fun getPinCode(
@@ -142,6 +177,23 @@ data class SimklPinResponse(
     @SerializedName("expires_in") val expiresIn: Int = 600,
     @SerializedName("interval") val interval: Int = 5,
     @SerializedName("device_code") val deviceCode: String? = null
+)
+
+data class SimklOAuth2DeviceResponse(
+    @SerializedName("device_code") val deviceCode: String,
+    @SerializedName("user_code") val userCode: String,
+    @SerializedName("verification_uri") val verificationUri: String,
+    @SerializedName("verification_uri_complete") val verificationUriComplete: String? = null,
+    @SerializedName("expires_in") val expiresIn: Int = 900,
+    @SerializedName("interval") val interval: Int = 5
+)
+
+data class SimklOAuth2TokenResponse(
+    @SerializedName("token_type") val tokenType: String? = null,
+    @SerializedName("access_token") val accessToken: String? = null,
+    @SerializedName("refresh_token") val refreshToken: String? = null,
+    @SerializedName("expires_in") val expiresIn: Long? = null,
+    @SerializedName("scope") val scope: String? = null
 )
 
 data class SimklPinPollResponse(

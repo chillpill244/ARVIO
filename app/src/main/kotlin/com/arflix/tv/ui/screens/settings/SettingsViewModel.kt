@@ -3114,6 +3114,7 @@ class SettingsViewModel @Inject constructor(
 
     fun cancelSimklAuth() {
         simklPollingJob?.cancel()
+        simklAuthManager.cancelPinAuth()
         _uiState.value = _uiState.value.copy(
             simklPin = null,
             isSimklAuthStarting = false,
