@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -403,7 +404,7 @@ fun PlayerScreen(
     var subtitleTrackIndex by remember { mutableIntStateOf(0) }
     var subtitlePanelFocus by remember { mutableIntStateOf(0) } // 0=lang panel, 1=track panel
     // In-player subtitle settings state (rendered as the "Settings" tab inside the Subs menu)
-    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Delay, 1=Size, 2=Vertical, 3=Auto Sync
+    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Auto Sync, 1=Delay, 2=Size, 3=Vertical
     var subtitleSyncOffsetMs by remember { mutableLongStateOf(0L) }
     var subtitleSizePct by remember { mutableIntStateOf(100) }
     var subtitleVerticalPct by remember {
@@ -2558,12 +2559,12 @@ fun PlayerScreen(
                                     // In the settings rows, Left decreases the focused value.
                                     subtitleMenuTab == 1 -> {
                                         when (subtitleSettingsRow) {
-                                            0 -> {
+                                            1 -> {
                                                 autoSyncController.clearAndCancel()
                                                 subtitleSyncOffsetMs = (subtitleSyncOffsetMs - 100L).coerceAtLeast(-10000L)
                                             }
-                                            1 -> subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50)
-                                            2 -> subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0)
+                                            2 -> subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50)
+                                            3 -> subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0)
                                         }
                                     }
                                     subtitlePanelFocus == 1 -> {
@@ -2578,12 +2579,12 @@ fun PlayerScreen(
                                     subtitleMenuTab == 1 && subtitleSettingsRow == -1 -> { /* no-op */ }
                                     subtitleMenuTab == 1 -> {
                                         when (subtitleSettingsRow) {
-                                            0 -> {
+                                            1 -> {
                                                 autoSyncController.clearAndCancel()
                                                 subtitleSyncOffsetMs = (subtitleSyncOffsetMs + 100L).coerceAtMost(10000L)
                                             }
-                                            1 -> subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300)
-                                            2 -> subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50)
+                                            2 -> subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300)
+                                            3 -> subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50)
                                         }
                                     }
                                     subtitleMenuTab == 0 && subtitlePanelFocus == 1 -> {
@@ -2604,9 +2605,9 @@ fun PlayerScreen(
                             Key.Enter, Key.DirectionCenter -> {
                                 if (subtitleMenuTab == 1) {
                                     // From the tab header, Enter drops into the first settings row;
-                                    // on row 3 (Auto Sync), Enter starts/stops hybrid auto sync.
+                                    // on row 0 (Auto Sync), Enter starts/stops hybrid auto sync.
                                     if (subtitleSettingsRow == -1) subtitleSettingsRow = 0
-                                    else if (subtitleSettingsRow == 3) triggerAutoSync()
+                                    else if (subtitleSettingsRow == 0) triggerAutoSync()
                                 } else if (subtitlePanelFocus == 0) {
                                     if (subtitleLangIndex == 0) {
                                         viewModel.disableSubtitles()
@@ -4510,7 +4511,13 @@ private fun SubtitleMenu(
                     )
                 }
 
-                Box(modifier = Modifier.height(300.dp)) {
+                Box(
+                    modifier = if (activeTab == 1) {
+                        Modifier.heightIn(min = 300.dp)
+                    } else {
+                        Modifier.height(300.dp)
+                    }
+                ) {
                     if (activeTab == 0) {
                         // Two-panel layout: language list (left) | tracks for selected language (right)
                         Row(modifier = Modifier.fillMaxSize()) {
@@ -4628,9 +4635,9 @@ private fun SubtitleMenu(
                             }
                         }
                     } else {
-                        // Settings tab — subtitle delay / size / vertical position
+                        // Settings tab — auto sync / subtitle delay / size / vertical position
                         SubtitleSettingsContent(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxWidth(),
                             selectedRow = settingsRow,
                             syncOffsetMs = syncOffsetMs,
                             sizePct = sizePct,
@@ -5968,12 +5975,12 @@ private fun SubtitleSettingsContent(
         is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Analyzing -> accent
         is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Failed,
         is com.arflix.tv.ui.screens.player.autosync.AutoSyncStatus.Unavailable -> Color(0xFFFBBF24)
-        else -> if (selectedRow == 3 && !layoutAsRow) accent else Color.White
+        else -> if (selectedRow == 0 && !layoutAsRow) accent else Color.White
     }
 
     @Composable
     fun autoSyncRow() {
-        val showSelection = selectedRow == 3 && !layoutAsRow
+        val showSelection = selectedRow == 0 && !layoutAsRow
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -5987,7 +5994,7 @@ private fun SubtitleSettingsContent(
                     shape = RoundedCornerShape(8.dp)
                 )
                 .clickable {
-                    onRowSelect(3)
+                    onRowSelect(0)
                     onTriggerAutoSync()
                 }
                 .padding(horizontal = 14.dp, vertical = if (layoutAsRow) 10.dp else 12.dp),
@@ -5998,15 +6005,18 @@ private fun SubtitleSettingsContent(
                 text = "Auto Sync",
                 color = Color.White,
                 fontSize = if (layoutAsRow) 13.sp else 14.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
             )
+            Spacer(modifier = Modifier.width(12.dp))
             Text(
                 text = autoSyncLabel,
                 color = autoSyncActionColor,
                 fontSize = if (layoutAsRow) 12.sp else 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
         }
     }
@@ -6017,10 +6027,10 @@ private fun SubtitleSettingsContent(
             modifier = cellModifier,
             label = stringResource(R.string.subtitle_delay),
             value = offsetLabel,
-            selected = selectedRow == 0,
+            selected = selectedRow == 1,
             accent = accent,
             compact = layoutAsRow,
-            onClick = { onRowSelect(0) },
+            onClick = { onRowSelect(1) },
             onDecrease = onOffsetDecrease,
             onIncrease = onOffsetIncrease
         )
@@ -6028,10 +6038,10 @@ private fun SubtitleSettingsContent(
             modifier = cellModifier,
             label = stringResource(R.string.subtitle_size_label),
             value = "${sizePct}%",
-            selected = selectedRow == 1,
+            selected = selectedRow == 2,
             accent = accent,
             compact = layoutAsRow,
-            onClick = { onRowSelect(1) },
+            onClick = { onRowSelect(2) },
             onDecrease = onSizeDecrease,
             onIncrease = onSizeIncrease
         )
@@ -6039,21 +6049,22 @@ private fun SubtitleSettingsContent(
             modifier = cellModifier,
             label = stringResource(R.string.subtitle_vertical_position),
             value = "${verticalPct}%",
-            selected = selectedRow == 2,
+            selected = selectedRow == 3,
             accent = accent,
             compact = layoutAsRow,
-            onClick = { onRowSelect(2) },
+            onClick = { onRowSelect(3) },
             onDecrease = onVerticalDecrease,
             onIncrease = onVerticalIncrease
         )
     }
 
     if (layoutAsRow) {
-        // Mobile: three settings side by side + Auto Sync row underneath.
+        // Mobile: Auto Sync row first, three settings side by side underneath.
         Column(
             modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            autoSyncRow()
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -6061,17 +6072,16 @@ private fun SubtitleSettingsContent(
             ) {
                 cells(Modifier.weight(1f))
             }
-            autoSyncRow()
         }
     } else {
-        // TV: three settings + Auto Sync stacked as vertical rows.
+        // TV: Auto Sync row first, three settings stacked underneath.
         Column(
             modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            cells(Modifier.fillMaxWidth())
-            Spacer(modifier = Modifier.height(4.dp))
             autoSyncRow()
+            Spacer(modifier = Modifier.height(4.dp))
+            cells(Modifier.fillMaxWidth())
         }
     }
 }
