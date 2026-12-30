@@ -170,8 +170,8 @@ class CatalogRepository @Inject constructor(
             parseCatalogsJson(prefs[catalogsKey(profileId)]).distinctBy { it.id }
         )
         val resolved = sanitizeCollectionCatalogs(readCatalogsFromPrefs(profileId, prefs))
-        // One-time migration/sync for old keys and merged legacy custom entries.
-        if (resolved.isNotEmpty() && resolved != primary) {
+        // One-time migration/sync for old keys and stripped built-in collection tiles.
+        if (resolved.isNotEmpty() && ArvioCollections.withoutTiles(resolved) != primary) {
             saveCatalogs(resolved)
         }
         return resolved
@@ -314,6 +314,7 @@ class CatalogRepository @Inject constructor(
         val sanitized = catalogs
             .distinctBy { it.id }
             .mapNotNull { normalizeCatalogConfig(it) }
+            .let(ArvioCollections::withoutTiles)
         context.settingsDataStore.edit { prefs ->
             prefs[catalogsKey(profileId)] = gson.toJson(sanitized)
         }
@@ -325,6 +326,7 @@ class CatalogRepository @Inject constructor(
         val sanitized = catalogs
             .distinctBy { it.id }
             .mapNotNull { normalizeCatalogConfig(it) }
+            .let(ArvioCollections::withoutTiles)
         context.settingsDataStore.edit { prefs ->
             prefs[catalogsKey(safeProfileId)] = gson.toJson(sanitized)
         }
@@ -347,14 +349,15 @@ class CatalogRepository @Inject constructor(
         val profileId = activeProfileId()
         val prefs = context.settingsDataStore.data.first()
         val hidden = decodeHiddenPreinstalled(profileId, prefs)
+        val defaultRows = ArvioCollections.withoutTiles(defaultPreinstalled)
         val effectiveDefaults = if (hidden.isEmpty()) {
-            defaultPreinstalled
+            defaultRows
         } else {
-            defaultPreinstalled.filterNot { it.id in hidden }
+            defaultRows.filterNot { it.id in hidden }
         }
 
-        val defaultIds = defaultPreinstalled.map { it.id }.toSet()
-        val existing = getCatalogs().mapNotNull { cfg ->
+        val defaultIds = defaultRows.map { it.id }.toSet()
+        val existing = ArvioCollections.withoutTiles(getCatalogs()).mapNotNull { cfg ->
             if ((cfg.kind == CatalogKind.COLLECTION || cfg.kind == CatalogKind.COLLECTION_RAIL) &&
                 !defaultIds.contains(cfg.id)
             ) {
@@ -429,7 +432,7 @@ class CatalogRepository @Inject constructor(
         if (existing != merged) {
             saveCatalogs(merged)
         }
-        return merged
+        return ArvioCollections.withTiles(merged, hidden)
     }
 
     suspend fun syncAddonCatalogs(addons: List<Addon>): Boolean {
@@ -1049,8 +1052,12 @@ class CatalogRepository @Inject constructor(
                 val collectionHeroImageUrl = asTrimmedString(row["collectionHeroImageUrl"])
                 val collectionHeroGifUrl = asTrimmedString(row["collectionHeroGifUrl"])
                 val collectionHeroVideoUrl = asTrimmedString(row["collectionHeroVideoUrl"])
+                val collectionClearLogoUrl = asTrimmedString(row["collectionClearLogoUrl"])
                 val collectionTileShape = parseCollectionTileShapeCompat(asTrimmedString(row["collectionTileShape"]))
                 val collectionHideTitle = (row["collectionHideTitle"] as? Boolean) ?: false
+                val packId = asTrimmedString(row["packId"])
+                val packName = asTrimmedString(row["packName"])
+                val collectionRailKey = asTrimmedString(row["collectionRailKey"])
                 val collectionSources = runCatching {
                     val jsonValue = gson.toJson(row["collectionSources"])
                     gson.fromJson<List<CollectionSourceConfig>>(
@@ -1094,10 +1101,14 @@ class CatalogRepository @Inject constructor(
                         collectionHeroImageUrl = collectionHeroImageUrl,
                         collectionHeroGifUrl = collectionHeroGifUrl,
                         collectionHeroVideoUrl = collectionHeroVideoUrl,
+                        collectionClearLogoUrl = collectionClearLogoUrl,
                         collectionTileShape = collectionTileShape,
                         collectionHideTitle = collectionHideTitle,
                         collectionSources = collectionSources,
-                        requiredAddonUrls = requiredAddonUrls
+                        requiredAddonUrls = requiredAddonUrls,
+                        packId = packId,
+                        packName = packName,
+                        collectionRailKey = collectionRailKey
                     )
                 )
             }
@@ -1153,10 +1164,14 @@ class CatalogRepository @Inject constructor(
             collectionHeroImageUrl = config.collectionHeroImageUrl?.trim().takeUnless { it.isNullOrBlank() },
             collectionHeroGifUrl = config.collectionHeroGifUrl?.trim().takeUnless { it.isNullOrBlank() },
             collectionHeroVideoUrl = config.collectionHeroVideoUrl?.trim().takeUnless { it.isNullOrBlank() },
+            collectionClearLogoUrl = config.collectionClearLogoUrl?.trim().takeUnless { it.isNullOrBlank() },
             collectionTileShape = normalizedCollectionTileShape,
             collectionHideTitle = config.collectionHideTitle,
             collectionSources = config.collectionSources,
-            requiredAddonUrls = config.requiredAddonUrls.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            requiredAddonUrls = config.requiredAddonUrls.map { it.trim() }.filter { it.isNotBlank() }.distinct(),
+            packId = config.packId?.trim().takeUnless { it.isNullOrBlank() },
+            packName = config.packName?.trim().takeUnless { it.isNullOrBlank() },
+            collectionRailKey = config.collectionRailKey?.trim().takeUnless { it.isNullOrBlank() }
         )
     }
 
@@ -1256,24 +1271,30 @@ class CatalogRepository @Inject constructor(
                     }
                 }
             }
-            return base
+            return ArvioCollections.withTiles(base, hiddenPreinstalled)
         }
 
         // Legacy fallback keys (pre profile-scoping).
         val legacyDefault = parseCatalogsJson(prefs[legacyDefaultKey])
         if (legacyDefault.isNotEmpty()) {
-            return legacyDefault
-                .distinctBy { it.id }
-                .map { refreshBundledPreinstalledCatalog(it) }
-                .filterNot { it.isHidden() }
+            return ArvioCollections.withTiles(
+                legacyDefault
+                    .distinctBy { it.id }
+                    .map { refreshBundledPreinstalledCatalog(it) }
+                    .filterNot { it.isHidden() },
+                hiddenPreinstalled
+            )
         }
 
         val legacyGlobal = parseCatalogsJson(prefs[legacyGlobalKey])
         if (legacyGlobal.isNotEmpty()) {
-            return legacyGlobal
-                .distinctBy { it.id }
-                .map { refreshBundledPreinstalledCatalog(it) }
-                .filterNot { it.isHidden() }
+            return ArvioCollections.withTiles(
+                legacyGlobal
+                    .distinctBy { it.id }
+                    .map { refreshBundledPreinstalledCatalog(it) }
+                    .filterNot { it.isHidden() },
+                hiddenPreinstalled
+            )
         }
 
         return emptyList()

@@ -278,13 +278,15 @@ private fun localizedCategoryTitle(category: Category): String = when (category.
     "trending_series"          -> stringResource(R.string.trending_series)
     "trending_tv"              -> stringResource(R.string.trending_in_shows)
     "trending_anime"           -> stringResource(R.string.trending_anime)
-    "collection_row_service"   -> stringResource(R.string.services)
-    "collection_row_genre"     -> stringResource(R.string.genres)
-    "collection_row_decade"    -> stringResource(R.string.decades)
-    "collection_row_franchise" -> stringResource(R.string.franchises)
-    "collection_row_network"   -> stringResource(R.string.networks)
-    "collection_row_featured"  -> stringResource(R.string.featured)
-    else                       -> category.title
+    "collection_row_service"                  -> stringResource(R.string.services)
+    "collection_row_genre"                    -> stringResource(R.string.genres)
+    "collection_row_decade"                   -> stringResource(R.string.decades)
+    "collection_row_franchise"                -> stringResource(R.string.franchises)
+    "collection_row_network"                  -> stringResource(R.string.networks)
+    "collection_row_featured"                 -> stringResource(R.string.featured)
+    "collection_row_kaptain_moods_and_vibes"  -> "Moods & Vibes"
+    "collection_row_kaptain_awards"           -> "Awards"
+    else                                      -> category.title
 }
 
 private fun deduplicateHomeCategories(categories: List<Category>): List<Category> {

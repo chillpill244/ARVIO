@@ -46,9 +46,9 @@ sealed class Screen(val route: String) {
     object Watchlist : Screen("watchlist") {
         fun downloadsRoute() = "watchlist?tab=1"
     }
-    object CollectionDetails : Screen("collections/{catalogId}") {
-        fun createRoute(catalogId: String): String {
-            return "collections/${android.net.Uri.encode(catalogId)}"
+    object CollectionDetails : Screen("collections/{catalogId}?sourceIndex={sourceIndex}") {
+        fun createRoute(catalogId: String, sourceIndex: Int = -1): String {
+            return "collections/${android.net.Uri.encode(catalogId)}?sourceIndex=$sourceIndex"
         }
     }
     object Tv : Screen("tv?channelId={channelId}&streamUrl={streamUrl}") {
@@ -418,21 +418,32 @@ fun AppNavigation(
             )
         }
 
-        // Details screen
+        // Collection details screen (folder rows or single-collection grid)
         composable(
             route = Screen.CollectionDetails.route,
-            arguments = listOf(navArgument("catalogId") { type = NavType.StringType })
+            arguments = listOf(
+                navArgument("catalogId") { type = NavType.StringType },
+                navArgument("sourceIndex") {
+                    type = NavType.IntType
+                    defaultValue = -1
+                }
+            )
         ) { backStackEntry ->
             val catalogId = backStackEntry.arguments?.getString("catalogId").orEmpty()
+            val sourceIndex = backStackEntry.arguments?.getInt("sourceIndex") ?: -1
             if (catalogId.isBlank()) {
                 navigateHome()
                 return@composable
             }
             CollectionDetailsScreen(
                 catalogId = catalogId,
+                sourceIndex = sourceIndex,
                 currentProfile = currentProfile,
                 onNavigateToDetails = { mediaType, mediaId ->
                     navController.navigate(Screen.Details.createRoute(mediaType, mediaId))
+                },
+                onOpenSubCollection = { id, idx ->
+                    navController.navigate(Screen.CollectionDetails.createRoute(id, idx))
                 },
                 onNavigateToHome = { navigateHome() },
                 onNavigateToSearch = { navigateTopLevel(Screen.Search.route) },

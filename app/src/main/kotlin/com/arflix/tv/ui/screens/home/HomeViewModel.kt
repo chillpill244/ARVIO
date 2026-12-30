@@ -16,7 +16,7 @@ import coil.size.Precision
 import com.arflix.tv.data.model.Category
 import com.arflix.tv.data.model.CatalogConfig
 import com.arflix.tv.data.model.CatalogKind
-import com.arflix.tv.data.model.CollectionGroupKind
+import com.arflix.tv.data.model.collectionRailKeyOrGroup
 import com.arflix.tv.data.model.MediaItem
 import com.arflix.tv.data.model.MediaType
 import com.arflix.tv.data.repository.MediaRepository
@@ -697,8 +697,9 @@ class HomeViewModel @Inject constructor(
 
     private fun isCollectionTileConfig(cfg: CatalogConfig): Boolean = cfg.kind == CatalogKind.COLLECTION
 
-    private fun collectionRowId(group: CollectionGroupKind): String {
-        return "collection_row_${group.name.lowercase(Locale.US)}"
+    private fun collectionRowId(cfg: CatalogConfig): String? {
+        val key = cfg.collectionRailKeyOrGroup ?: return null
+        return "collection_row_${key.lowercase(Locale.US)}"
     }
 
     private fun hasRealItems(category: Category?): Boolean {
@@ -2160,14 +2161,15 @@ class HomeViewModel @Inject constructor(
                         if (!isCollectionRailConfig(cfg) || !CollectionTemplateManifest.isValidCollectionConfig(cfg)) {
                             return@mapNotNull null
                         }
-                        val group = cfg.collectionGroup ?: return@mapNotNull null
+                        val railKey = cfg.collectionRailKeyOrGroup ?: return@mapNotNull null
+                        val rowId = collectionRowId(cfg) ?: return@mapNotNull null
                         val items = collectionConfigs
-                            .filter { it.collectionGroup == group }
+                            .filter { it.collectionRailKeyOrGroup == railKey }
                         if (items.isEmpty()) {
                             null
                         } else {
                             HomeCollectionRow(
-                                id = collectionRowId(group),
+                                id = rowId,
                                 title = cfg.title,
                                 items = items
                             )
@@ -2180,8 +2182,8 @@ class HomeViewModel @Inject constructor(
                     when {
                         isCollectionTileConfig(cfg) -> null
                         isCollectionRailConfig(cfg) -> {
-                            val group = cfg.collectionGroup ?: return@mapNotNull null
-                            collectionCategoryById[collectionRowId(group)]?.let { toCollectionCategory(it) }
+                            val rowId = collectionRowId(cfg) ?: return@mapNotNull null
+                            collectionCategoryById[rowId]?.let { toCollectionCategory(it) }
                         }
                         else -> categoryById[cfg.id]
                     }
@@ -2816,7 +2818,7 @@ class HomeViewModel @Inject constructor(
             rows.add(
                 Category(
                     id = if (isCollectionRailConfig(cfg)) {
-                        collectionRowId(cfg.collectionGroup ?: return@forEach)
+                        collectionRowId(cfg) ?: return@forEach
                     } else {
                         cfg.id
                     },

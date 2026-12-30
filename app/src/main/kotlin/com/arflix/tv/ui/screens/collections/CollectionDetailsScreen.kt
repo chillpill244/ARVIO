@@ -92,6 +92,7 @@ enum class CollectionTab { MOVIES, SERIES }
 
 data class CollectionDetailsUiState(
     val catalog: CatalogConfig? = null,
+    val showFolderRows: Boolean = false,
     val movieItems: List<MediaItem> = emptyList(),
     val seriesItems: List<MediaItem> = emptyList(),
     val supportsMovies: Boolean = false,
@@ -127,23 +128,52 @@ class CollectionDetailsViewModel @Inject constructor(
         const val TMDB_COLLECTION_PREFIX = "tmdb_collection:"
     }
 
-    fun load(catalogId: String) {
+    private var loadedKey: String? = null
+
+    fun load(catalogId: String, sourceIndex: Int = -1) {
         viewModelScope.launch {
             val normalizedCatalogId = normalizeCatalogId(catalogId)
-            // Skip reload if this catalog is already loaded — the composable is re-entered
-            // after back navigation (Navigation Compose tears down composables on forward nav)
-            // and we want to preserve all paginated data so saved scroll positions stay valid.
+            val key = "$normalizedCatalogId#$sourceIndex"
+            // Skip reload if this catalog/source view is already loaded — the composable is
+            // re-entered after back navigation and we want to preserve scroll and paginated data.
             val current = _uiState.value
-            if (current.catalog?.id == normalizedCatalogId && !current.isLoadingMovies && !current.isLoadingSeries) return@launch
+            if (loadedKey == key && current.catalog != null &&
+                (current.showFolderRows || (!current.isLoadingMovies && !current.isLoadingSeries))
+            ) return@launch
 
+            loadedKey = key
             _uiState.value = CollectionDetailsUiState(isLoadingMovies = true, isLoadingSeries = true)
-            val catalog = catalogRepository.getCatalogs().firstOrNull { it.id == normalizedCatalogId || it.id == catalogId }
+            val rawCatalog = catalogRepository.getCatalogs().firstOrNull { it.id == normalizedCatalogId || it.id == catalogId }
                 ?: syntheticTmdbCollectionCatalog(normalizedCatalogId)
-            if (catalog == null) {
+            if (rawCatalog == null) {
                 _uiState.value = CollectionDetailsUiState(
                     isLoadingMovies = false,
                     isLoadingSeries = false,
                     error = "Collection not found"
+                )
+                return@launch
+            }
+            val scopedSource = sourceIndex.takeIf { it in rawCatalog.collectionSources.indices }
+                ?.let { rawCatalog.collectionSources[it] }
+            val catalog = if (scopedSource != null) {
+                val subTitle = com.arflix.tv.data.model.cleanCatalogTitle(scopedSource.title) ?: rawCatalog.title
+                rawCatalog.copy(
+                    id = "${rawCatalog.id}#$sourceIndex",
+                    title = subTitle,
+                    collectionSources = listOf(scopedSource)
+                )
+            } else {
+                rawCatalog
+            }
+            val showFolderRows = scopedSource == null &&
+                rawCatalog.collectionSources.size >= 2 &&
+                rawCatalog.collectionSources.any { !com.arflix.tv.data.model.cleanCatalogTitle(it.title).isNullOrBlank() }
+            if (showFolderRows) {
+                _uiState.value = CollectionDetailsUiState(
+                    catalog = rawCatalog,
+                    showFolderRows = true,
+                    isLoadingMovies = false,
+                    isLoadingSeries = false
                 )
                 return@launch
             }
@@ -376,9 +406,11 @@ class CollectionDetailsViewModel @Inject constructor(
 @Composable
 fun CollectionDetailsScreen(
     catalogId: String,
+    sourceIndex: Int = -1,
     currentProfile: com.arflix.tv.data.model.Profile? = null,
     viewModel: CollectionDetailsViewModel = hiltViewModel(),
     onNavigateToDetails: (MediaType, Int) -> Unit,
+    onOpenSubCollection: (String, Int) -> Unit = { _, _ -> },
     onNavigateToHome: () -> Unit,
     onNavigateToSearch: () -> Unit,
     onNavigateToWatchlist: () -> Unit,
@@ -389,8 +421,19 @@ fun CollectionDetailsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val cardLogoUrls by viewModel.cardLogoUrls.collectAsStateWithLifecycle()
-    LaunchedEffect(catalogId) { viewModel.load(catalogId) }
+    LaunchedEffect(catalogId, sourceIndex) { viewModel.load(catalogId, sourceIndex) }
     BackHandler(onBack = onBack)
+
+    val folderCatalog = uiState.catalog?.takeIf { uiState.showFolderRows }
+    if (folderCatalog != null) {
+        CollectionFolderRowsView(
+            folder = folderCatalog,
+            onOpenItem = onNavigateToDetails,
+            onOpenSubCollection = { idx -> onOpenSubCollection(folderCatalog.id, idx) },
+            onBack = onBack
+        )
+        return
+    }
 
     val rowKey = remember(catalogId) { "collection:$catalogId" }
     val usePosterCards = uiState.catalog?.collectionGroup != CollectionGroupKind.GENRE &&
