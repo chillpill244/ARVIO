@@ -2909,12 +2909,27 @@ class IptvRepository @Inject constructor(
         val genre: String? = null
     )
 
+    private data class XtreamMediaMetadata(
+        val quality: String? = null,
+        val description: String = "",
+        val sizeBytes: Long? = null
+    )
+
+    private val vodMediaMetadataCache = object : LinkedHashMap<Int, XtreamMediaMetadata>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, XtreamMediaMetadata>?): Boolean =
+            size > 300
+    }
+    private val vodMediaMetadataLock = Any()
+
     private data class XtreamSeriesEpisode(
         val id: Int,
         val season: Int,
         val episode: Int,
         val title: String,
-        val containerExtension: String?
+        val containerExtension: String?,
+        val qualityHint: String? = null,
+        val mediaDescription: String = "",
+        val estimatedSizeBytes: Long? = null
     )
 
     private data class ResolverSeriesEntry(
@@ -2956,6 +2971,9 @@ class IptvRepository @Inject constructor(
         val confidence: Float,
         val method: String,
         val title: String? = null,
+        val qualityHint: String? = null,
+        val mediaDescription: String = "",
+        val estimatedSizeBytes: Long? = null,
         val savedAtMs: Long
     )
 
@@ -3013,7 +3031,7 @@ class IptvRepository @Inject constructor(
         // Bumping the key avoids parsing failures against the legacy single-id format.
         private val seriesBindingPrefKey = "series_binding_map_v2"
         private fun seriesInfoPrefKey(providerKey: String, seriesId: Int): String =
-            "series_info_${(providerKey + "|" + seriesId).hashCode()}"
+            "series_info_v2_${(providerKey + "|" + seriesId).hashCode()}"
 
         suspend fun refreshCatalog(
             providerKey: String,
@@ -3145,6 +3163,9 @@ class IptvRepository @Inject constructor(
                     confidence = 0.995f,
                     method = "fast_path_cache",
                     title = best.episode.title,
+                    qualityHint = best.episode.qualityHint,
+                    mediaDescription = best.episode.mediaDescription,
+                    estimatedSizeBytes = best.episode.estimatedSizeBytes,
                     savedAtMs = now
                 )
             }
@@ -3222,6 +3243,9 @@ class IptvRepository @Inject constructor(
                                 confidence = 0.995f,
                                 method = "series_binding",
                                 title = hit.episode.title,
+                                qualityHint = hit.episode.qualityHint,
+                                mediaDescription = hit.episode.mediaDescription,
+                                estimatedSizeBytes = hit.episode.estimatedSizeBytes,
                                 savedAtMs = System.currentTimeMillis()
                             )
                         }
@@ -3312,6 +3336,9 @@ class IptvRepository @Inject constructor(
                         confidence = hit.first.confidence,
                         method = hit.first.method,
                         title = hit.second.title,
+                        qualityHint = hit.second.qualityHint,
+                        mediaDescription = hit.second.mediaDescription,
+                        estimatedSizeBytes = hit.second.estimatedSizeBytes,
                         savedAtMs = System.currentTimeMillis()
                     )
                 }
@@ -3875,13 +3902,18 @@ class IptvRepository @Inject constructor(
             // whose TMDB/IMDb id is present in the provider catalog (the common
             // case). The full token index is built lazily only if both ID
             // lookups miss and we need to fall back to title-based matching.
-            fun finalizeIdMatches(
+            suspend fun finalizeIdMatches(
                 matches: List<XtreamVodStream>,
                 fallbackTitle: String
             ): List<StreamSource> {
-                val sources = sortVodSources(
+                val baseSources = sortVodSources(
                     matches.mapNotNull { it.toMovieVodSource(creds, title.ifBlank { fallbackTitle }) }
                 )
+                val sources = if (allowNetwork) {
+                    enrichMovieVodSourcesWithInfo(creds, baseSources)
+                } else {
+                    baseSources
+                }
                 if (cacheKey != null && sources.isNotEmpty()) {
                     storeCachedMovieSources(cacheKey, sources, credsFingerprint)
                 }
@@ -3922,7 +3954,7 @@ class IptvRepository @Inject constructor(
 
             if (matches.isEmpty()) return@withContext emptyList()
 
-            val sources = sortVodSources(
+            val baseSources = sortVodSources(
                 matches.mapNotNull {
                     it.toMovieVodSource(
                         creds,
@@ -3930,6 +3962,11 @@ class IptvRepository @Inject constructor(
                     )
                 }
             )
+            val sources = if (allowNetwork) {
+                enrichMovieVodSourcesWithInfo(creds, baseSources)
+            } else {
+                baseSources
+            }
             if (cacheKey != null && sources.isNotEmpty()) {
                 storeCachedMovieSources(cacheKey, sources, credsFingerprint)
             }
@@ -3981,13 +4018,20 @@ class IptvRepository @Inject constructor(
                     val ext = resolved.containerExtension?.trim()?.ifBlank { null } ?: "mp4"
                     val streamUrl = "${creds.baseUrl}/series/${creds.username}/${creds.password}/${resolved.streamId}.$ext"
                     val sourceName = resolvedTitle.ifBlank { "$title S${season}E${episode}" }
+                    val inferred = inferQuality(sourceName)
+                    val resolvedQuality = if (inferred != "VOD") inferred else (resolved.qualityHint ?: "VOD")
+                    val resolvedSizeLabel = resolved.estimatedSizeBytes?.takeIf { it > 0L }
+                        ?.let { com.arflix.tv.util.smartstream.StreamMetadata.formatBytes(it) }
+                        .orEmpty()
                     StreamSource(
                         source = sourceName,
                         addonName = "IPTV Series VOD",
                         addonId = "iptv_xtream_vod",
-                        quality = inferQuality(sourceName),
-                        size = "",
-                        url = streamUrl
+                        quality = resolvedQuality,
+                        size = resolvedSizeLabel,
+                        sizeBytes = resolved.estimatedSizeBytes,
+                        url = streamUrl,
+                        description = resolved.mediaDescription.ifBlank { null }
                     )
                 }
             }
@@ -4137,13 +4181,18 @@ class IptvRepository @Inject constructor(
             .toList()
         val bestScore = scored.firstOrNull()?.third ?: return emptyList()
         val minScore = maxOf(45, bestScore - 120)
-        return sortVodSources(
+        val baseSources = sortVodSources(
             scored
                 .asSequence()
                 .takeWhile { it.third >= minScore }
                 .mapNotNull { it.first.toEpisodeVodSource(creds, "$title S${season}E${episode}") }
                 .toList()
         )
+        return if (allowNetwork) {
+            enrichMovieVodSourcesWithInfo(creds, baseSources)
+        } else {
+            baseSources
+        }
     }
 
     private fun XtreamVodStream.toMovieVodSource(
@@ -4742,12 +4791,16 @@ class IptvRepository @Inject constructor(
         val title = rawTitle.ifBlank { "S${resolvedSeason}E${episodeNum}" }
         val ext = item.get("container_extension")?.asString?.trim()?.ifBlank { null }
             ?: infoObj?.get("container_extension")?.asString?.trim()?.ifBlank { null }
+        val meta = extractXtreamMediaMetadata(infoObj, item)
         return XtreamSeriesEpisode(
             id = id,
             season = resolvedSeason,
             episode = episodeNum,
             title = title,
-            containerExtension = ext
+            containerExtension = ext,
+            qualityHint = meta.quality,
+            mediaDescription = meta.description,
+            estimatedSizeBytes = meta.sizeBytes
         )
     }
 
@@ -4941,13 +4994,199 @@ class IptvRepository @Inject constructor(
     }
 
     private fun inferQuality(value: String): String {
-        val lower = value.lowercase(Locale.US)
-        return when {
-            lower.contains("2160") || lower.contains("4k") -> "4K"
-            lower.contains("1080") -> "1080p"
-            lower.contains("720") -> "720p"
-            lower.contains("480") -> "480p"
-            else -> "VOD"
+        return com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(value) ?: "VOD"
+    }
+
+    private suspend fun enrichMovieVodSourcesWithInfo(
+        creds: XtreamCredentials,
+        sources: List<StreamSource>
+    ): List<StreamSource> = coroutineScope {
+        if (sources.isEmpty()) return@coroutineScope sources
+        val needsLookup = sources.take(6).filter { src ->
+            src.description.isNullOrBlank()
+        }
+        if (needsLookup.isEmpty()) return@coroutineScope sources
+
+        val metaByUrl = withTimeoutOrNull(2_500L) {
+            needsLookup.map { src ->
+                async(Dispatchers.IO) {
+                    val vodId = extractVodStreamIdFromUrl(src.url) ?: return@async null
+                    val meta = fetchVodMediaMetadataCached(creds, vodId) ?: return@async null
+                    src.url.orEmpty() to meta
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }.orEmpty()
+        if (metaByUrl.isEmpty()) return@coroutineScope sources
+
+        sortVodSources(
+            sources.map { src ->
+                val meta = metaByUrl[src.url.orEmpty()] ?: return@map src
+                val resolvedQuality = if (src.quality != "VOD") src.quality else (meta.quality ?: src.quality)
+                val resolvedSizeLabel = src.size.ifBlank {
+                    meta.sizeBytes?.takeIf { it > 0L }
+                        ?.let { com.arflix.tv.util.smartstream.StreamMetadata.formatBytes(it) }
+                        .orEmpty()
+                }
+                src.copy(
+                    quality = resolvedQuality,
+                    size = resolvedSizeLabel,
+                    sizeBytes = src.sizeBytes ?: meta.sizeBytes,
+                    description = src.description?.ifBlank { null } ?: meta.description.ifBlank { null }
+                )
+            }
+        )
+    }
+
+    private suspend fun fetchVodMediaMetadataCached(
+        creds: XtreamCredentials,
+        vodId: Int
+    ): XtreamMediaMetadata? {
+        synchronized(vodMediaMetadataLock) {
+            vodMediaMetadataCache[vodId]?.let { return it }
+        }
+        val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_vod_info&vod_id=$vodId"
+        val json: JsonObject = runCatching<JsonObject?> {
+            requestJson(url, JsonObject::class.java, client = xtreamLookupHttpClient)
+        }.getOrNull() ?: return null
+        val infoObj = json.get("info")?.takeIf { it.isJsonObject }?.asJsonObject
+        val movieDataObj = json.get("movie_data")?.takeIf { it.isJsonObject }?.asJsonObject
+        val meta = extractXtreamMediaMetadata(infoObj, movieDataObj ?: json)
+        synchronized(vodMediaMetadataLock) {
+            vodMediaMetadataCache[vodId] = meta
+        }
+        return meta
+    }
+
+    private fun extractVodStreamIdFromUrl(url: String?): Int? {
+        if (url.isNullOrBlank()) return null
+        val lastSegment = url.substringBefore('?').substringAfterLast('/')
+        return lastSegment.substringBefore('.').toIntOrNull()
+    }
+
+    private fun extractXtreamMediaMetadata(
+        infoObj: JsonObject?,
+        fallbackObj: JsonObject? = null
+    ): XtreamMediaMetadata {
+        val videoObj = infoObj?.get("video")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: fallbackObj?.get("video")?.takeIf { it.isJsonObject }?.asJsonObject
+        val audioObj = infoObj?.get("audio")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: fallbackObj?.get("audio")?.takeIf { it.isJsonObject }?.asJsonObject
+
+        val width = parseFlexibleInt(videoObj?.get("width"))
+            ?: parseFlexibleInt(videoObj?.get("coded_width"))
+            ?: parseFlexibleInt(infoObj?.get("width"))
+        val height = parseFlexibleInt(videoObj?.get("height"))
+            ?: parseFlexibleInt(videoObj?.get("coded_height"))
+            ?: parseFlexibleInt(infoObj?.get("height"))
+        val rawResolution = videoObj?.get("resolution")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: infoObj?.get("resolution")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: fallbackObj?.get("resolution")?.takeIf { it.isJsonPrimitive }?.asString
+
+        val quality = when {
+            (height != null && height >= 1800) || (width != null && width >= 3600) -> "4K"
+            (height != null && height >= 1300) || (width != null && width >= 2400) -> "1440p"
+            (height != null && height >= 900) || (width != null && width >= 1800) -> "1080p"
+            (height != null && height >= 600) || (width != null && width >= 1200) -> "720p"
+            (height != null && height >= 400) -> "480p"
+            (height != null && height >= 280) -> "360p"
+            !rawResolution.isNullOrBlank() -> com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(rawResolution)
+            else -> null
+        }
+
+        val videoCodecRaw = videoObj?.get("codec_name")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase(Locale.US)
+        val videoCodec = when {
+            videoCodecRaw == null -> null
+            videoCodecRaw.contains("hevc") || videoCodecRaw.contains("265") -> "HEVC"
+            videoCodecRaw.contains("av1") -> "AV1"
+            videoCodecRaw.contains("264") || videoCodecRaw.contains("avc") -> "H.264"
+            else -> videoCodecRaw.uppercase(Locale.US)
+        }
+
+        val transfer = videoObj?.get("color_transfer")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase(Locale.US)
+        val codecTag = videoObj?.get("codec_tag_string")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase(Locale.US)
+        val sideData = videoObj?.get("side_data_list")?.toString()?.lowercase(Locale.US).orEmpty()
+        val hdr = when {
+            codecTag?.startsWith("dvh") == true || sideData.contains("dovi") || sideData.contains("dolby vision") -> "DV"
+            transfer == "smpte2084" -> "HDR10"
+            transfer == "arib-std-b67" -> "HLG"
+            else -> null
+        }
+
+        val audioCodecRaw = audioObj?.get("codec_name")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase(Locale.US)
+        val audioProfileRaw = audioObj?.get("profile")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase(Locale.US).orEmpty()
+        val hasAtmos = audioProfileRaw.contains("atmos")
+        val audioLang = audioObj?.get("tags")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("language")?.takeIf { it.isJsonPrimitive }?.asString
+            ?.trim()?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+        val audioCodec = when {
+            audioCodecRaw == null -> null
+            audioCodecRaw.contains("eac3") || audioCodecRaw.contains("e-ac-3") -> "EAC3"
+            audioCodecRaw.contains("ac3") -> "AC3"
+            audioCodecRaw.contains("truehd") -> "TrueHD"
+            audioCodecRaw.contains("dts") -> "DTS"
+            audioCodecRaw.contains("aac") -> "AAC"
+            audioCodecRaw.contains("opus") -> "Opus"
+            else -> audioCodecRaw.uppercase(Locale.US)
+        }
+        val channels = parseFlexibleInt(audioObj?.get("channels"))
+        val channelLabel = when {
+            channels == null -> null
+            channels >= 8 -> "7.1"
+            channels >= 6 -> "5.1"
+            channels == 2 -> "2.0"
+            else -> null
+        }
+
+        val videoBytes = videoObj?.get("tags")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("NUMBER_OF_BYTES")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
+        val audioBytes = audioObj?.get("tags")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("NUMBER_OF_BYTES")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
+        val taggedBytes = videoBytes + audioBytes
+
+        val rawBitrate = parseFlexibleInt(infoObj?.get("bitrate"))?.toLong()
+            ?: parseFlexibleInt(videoObj?.get("bit_rate"))?.toLong()
+            ?: 0L
+        val bitrateKbps = when {
+            rawBitrate <= 0L -> 0L
+            rawBitrate > 1_000_000L -> rawBitrate / 1000L
+            else -> rawBitrate
+        }
+        val durationSecs = parseFlexibleInt(infoObj?.get("duration_secs"))?.toLong()
+            ?: parseDurationSeconds(infoObj?.get("duration")?.takeIf { it.isJsonPrimitive }?.asString)
+            ?: 0L
+        val estimatedBytes = when {
+            taggedBytes > 0L -> taggedBytes
+            bitrateKbps > 0L && durationSecs > 0L -> (bitrateKbps * 1000L * durationSecs) / 8L
+            else -> null
+        }
+
+        val description = buildList {
+            quality?.let(::add)
+            videoCodec?.let(::add)
+            hdr?.let(::add)
+            listOfNotNull(
+                audioCodec,
+                if (hasAtmos) "Atmos" else null,
+                channelLabel
+            ).takeIf { it.isNotEmpty() }?.joinToString(" ")?.let(::add)
+            audioLang?.uppercase(Locale.US)?.let(::add)
+            if (bitrateKbps > 0L) add(String.format(Locale.US, "%.1f Mbps", bitrateKbps / 1000.0))
+        }.joinToString(" · ")
+
+        return XtreamMediaMetadata(
+            quality = quality,
+            description = description,
+            sizeBytes = estimatedBytes
+        )
+    }
+
+    private fun parseDurationSeconds(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.trim().split(':').mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+            2 -> parts[0] * 60L + parts[1]
+            else -> null
         }
     }
 
@@ -7977,7 +8216,33 @@ class IptvRepository @Inject constructor(
         val genre: String? = null,
         val director: String? = null,
         val cast: String? = null,
-        val releasedate: String? = null
+        val releasedate: String? = null,
+        val duration: String? = null,
+        @SerializedName("duration_secs") val durationSecs: Long? = null,
+        val bitrate: Long? = null,
+        val video: VodVideoInfo? = null,
+        val audio: VodAudioInfo? = null
+    )
+
+    data class VodStreamTags(
+        val language: String? = null,
+        @SerializedName("NUMBER_OF_BYTES") val numberOfBytes: String? = null
+    )
+
+    data class VodVideoInfo(
+        @SerializedName("codec_name") val codecName: String? = null,
+        val width: Int? = null,
+        val height: Int? = null,
+        @SerializedName("color_transfer") val colorTransfer: String? = null,
+        @SerializedName("codec_tag_string") val codecTagString: String? = null,
+        val tags: VodStreamTags? = null
+    )
+
+    data class VodAudioInfo(
+        @SerializedName("codec_name") val codecName: String? = null,
+        val profile: String? = null,
+        val channels: Int? = null,
+        val tags: VodStreamTags? = null
     )
 
     data class VodMovieData(

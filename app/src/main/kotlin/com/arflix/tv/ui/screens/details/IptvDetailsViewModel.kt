@@ -216,14 +216,55 @@ class IptvDetailsViewModel @Inject constructor(
         val streamUrl = iptvRepository.getVodStreamUrl(vodId, extension)
 
         val streams = if (!streamUrl.isNullOrBlank()) {
+            val info = vodInfo.info
+            val video = info?.video
+            val audio = info?.audio
+            val derivedQuality = when {
+                (video?.height ?: 0) >= 1800 || (video?.width ?: 0) >= 3600 -> "4K"
+                (video?.height ?: 0) >= 1300 || (video?.width ?: 0) >= 2400 -> "1440p"
+                (video?.height ?: 0) >= 900 || (video?.width ?: 0) >= 1800 -> "1080p"
+                (video?.height ?: 0) >= 600 || (video?.width ?: 0) >= 1200 -> "720p"
+                (video?.height ?: 0) >= 400 -> "480p"
+                else -> com.arflix.tv.util.StreamQualityParser.parseResolutionOrNull(info?.name) ?: "HD"
+            }
+            val hasAtmos = audio?.profile?.contains("atmos", ignoreCase = true) == true
+            val audioLang = audio?.tags?.language?.trim()?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+            val desc = buildList {
+                add(derivedQuality)
+                video?.codecName?.uppercase()?.let(::add)
+                when {
+                    video?.codecTagString?.lowercase()?.startsWith("dvh") == true -> add("DV")
+                    video?.colorTransfer?.lowercase() == "smpte2084" -> add("HDR10")
+                    video?.colorTransfer?.lowercase() == "arib-std-b67" -> add("HLG")
+                }
+                audio?.codecName?.uppercase()?.let(::add)
+                if (hasAtmos) add("Atmos")
+                when {
+                    (audio?.channels ?: 0) >= 8 -> add("7.1")
+                    (audio?.channels ?: 0) >= 6 -> add("5.1")
+                    (audio?.channels ?: 0) == 2 -> add("2.0")
+                }
+                audioLang?.uppercase()?.let(::add)
+            }.joinToString(" · ").ifBlank { null }
+            val taggedBytes = (video?.tags?.numberOfBytes?.toLongOrNull() ?: 0L) +
+                (audio?.tags?.numberOfBytes?.toLongOrNull() ?: 0L)
+            val bitrateKbps = (info?.bitrate ?: 0L).let { if (it > 1_000_000L) it / 1000L else it }
+            val durSecs = info?.durationSecs ?: 0L
+            val estBytes = when {
+                taggedBytes > 0L -> taggedBytes
+                bitrateKbps > 0L && durSecs > 0L -> (bitrateKbps * 1000L * durSecs) / 8L
+                else -> null
+            }
             listOf(
                 StreamSource(
-                    source = vodInfo.info?.name ?: "IPTV",
+                    source = info?.name ?: "IPTV",
                     addonName = "IPTV",
                     addonId = "iptv_xtream_vod",
-                    quality = "HD",
-                    size = "",
-                    url = streamUrl
+                    quality = derivedQuality,
+                    size = estBytes?.let { com.arflix.tv.util.smartstream.StreamMetadata.formatBytes(it) }.orEmpty(),
+                    sizeBytes = estBytes,
+                    url = streamUrl,
+                    description = desc
                 )
             )
         } else {
