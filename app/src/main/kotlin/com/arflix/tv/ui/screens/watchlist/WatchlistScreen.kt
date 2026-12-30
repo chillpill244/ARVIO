@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -73,6 +74,7 @@ import com.arflix.tv.ui.components.topBarFocusedItem
 import com.arflix.tv.ui.components.topBarMaxIndex
 import com.arflix.tv.ui.screens.downloads.DownloadsTab
 import com.arflix.tv.ui.screens.downloads.DownloadsViewModel
+import com.arflix.tv.ui.screens.watchlist.calendar.LibraryCalendarPane
 import com.arflix.tv.ui.theme.ArflixTypography
 import com.arflix.tv.ui.theme.Pink
 import com.arflix.tv.ui.theme.TextPrimary
@@ -179,6 +181,14 @@ fun WatchlistScreen(
             .focusRequester(rootFocusRequester)
             .focusable()
             .onKeyEvent { event ->
+                // Let Calendar tab handle its own D-pad focus naturally; keep Back working.
+                if (selectedTab == 2) {
+                    if (event.type == KeyEventType.KeyDown && (event.key == Key.Back || event.key == Key.Escape)) {
+                        if (isSidebarFocused) onBack() else isSidebarFocused = true
+                        return@onKeyEvent true
+                    }
+                    return@onKeyEvent false
+                }
                 if (event.type == KeyEventType.KeyDown) {
                     when (event.key) {
                         Key.Back, Key.Escape -> {
@@ -289,7 +299,21 @@ fun WatchlistScreen(
                 .fillMaxSize()
                 .padding(top = if (isMobile) 0.dp else AppTopBarContentTopInset)
         ) {
-            // Mobile-only animated pill segmented control
+            // Animated pill segmented control:
+            // Mobile: Watchlist (0) | Downloads (1) | Calendar (2)
+            // TV:     Watchlist (0) | Calendar (2)
+            val tabs = if (isMobile) {
+                listOf(
+                    0 to tr("Watchlist"),
+                    1 to tr("Downloads"),
+                    2 to "Calendar"
+                )
+            } else {
+                listOf(
+                    0 to tr("Watchlist"),
+                    2 to "Calendar"
+                )
+            }
             if (isMobile) {
                 Row(
                     modifier = Modifier
@@ -299,24 +323,24 @@ fun WatchlistScreen(
                         .background(Color.White.copy(alpha = 0.1f))
                         .padding(4.dp)
                 ) {
-                    listOf(tr("Watchlist"), tr("Downloads")).forEachIndexed { index, label ->
-                        val isSelected = selectedTab == index
+                    tabs.forEach { (tabId, label) ->
+                        val isSelected = selectedTab == tabId
                         val bgColor by animateColorAsState(
                             targetValue = if (isSelected) Color.White else Color.Transparent,
                             animationSpec = tween(durationMillis = 180),
-                            label = "tabBg$index"
+                            label = "tabBg$tabId"
                         )
                         val textColor by animateColorAsState(
                             targetValue = if (isSelected) Color(0xFF111111) else Color.White.copy(alpha = 0.45f),
                             animationSpec = tween(durationMillis = 180),
-                            label = "tabText$index"
+                            label = "tabText$tabId"
                         )
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(bgColor)
-                                .clickable { selectedTab = index }
+                                .clickable { selectedTab = tabId }
                                 .padding(vertical = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -330,9 +354,55 @@ fun WatchlistScreen(
                         }
                     }
                 }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .padding(start = 32.dp, top = 8.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    tabs.forEach { (tabId, label) ->
+                        val isSelected = selectedTab == tabId
+                        var tabFocused by remember { mutableStateOf(false) }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    when {
+                                        tabFocused -> Color.White
+                                        isSelected -> Color.White.copy(alpha = 0.22f)
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .onFocusChanged { tabFocused = it.isFocused }
+                                .clickable {
+                                    isSidebarFocused = false
+                                    selectedTab = tabId
+                                }
+                                .focusable()
+                                .padding(horizontal = 18.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = ArflixTypography.label.copy(
+                                    fontWeight = if (isSelected || tabFocused) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (tabFocused) Color(0xFF111111) else Color.White
+                            )
+                        }
+                    }
+                }
             }
 
-            if (isMobile && selectedTab == 1) {
+            if (selectedTab == 2) {
+                LibraryCalendarPane(
+                    onOpenDetails = { type, id -> onNavigateToDetails(type, id) },
+                    modifier = Modifier.weight(1f)
+                )
+            } else if (isMobile && selectedTab == 1) {
                 DownloadsTab(
                     uiState = downloadsUiState,
                     onPlayMovie = { onNavigateToPlayer(it) },
