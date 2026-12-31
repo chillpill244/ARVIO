@@ -261,7 +261,12 @@ class IptvRepository @Inject constructor(
     private var xtreamVodCacheKey: String? = null
     @Volatile
     private var xtreamVodLoadedAtMs: Long = 0L
+    private val _playlistRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val playlistRevision: kotlinx.coroutines.flow.StateFlow<Long> = _playlistRevision
     private val startupPrefetchInFlight = AtomicBoolean(false)
+    private val vodRefreshInFlight = AtomicBoolean(false)
+    private val seriesRefreshInFlight = AtomicBoolean(false)
+    private val seriesCatalogRefreshInFlight = AtomicBoolean(false)
 
     private fun buildGroupedChannels(channels: List<IptvChannel>): Map<String, List<IptvChannel>> =
         channels.groupBy { it.group.ifBlank { "Uncategorized" } }
@@ -1433,6 +1438,8 @@ class IptvRepository @Inject constructor(
                 cachedChannels = channels
                 cachedGroupedChannels = grouped
                 cachedStalkerApi = stalker
+                cachedPlaylistAt = System.currentTimeMillis()
+                _playlistRevision.value += 1L
                 val snapshot = IptvSnapshot(
                     channels = channels,
                     grouped = grouped,
@@ -1447,17 +1454,47 @@ class IptvRepository @Inject constructor(
                 return@withContext snapshot
             }
 
-            val cachedFromDisk = if (cachedChannels.isEmpty()) readCache(config) else null
+            val cachedFromDisk = if (cachedChannels.isEmpty()) {
+                readCache(config) ?: readChannelCache(config)?.let { ch ->
+                    IptvCachePayload(
+                        channels = ch.channels,
+                        nowNext = emptyMap(),
+                        loadedAtEpochMs = ch.loadedAtEpochMs,
+                        configSignature = ch.configSignature,
+                        sourceSignature = ch.sourceSignature,
+                        discoveredEpgUrls = ch.discoveredEpgUrls
+                    )
+                }
+            } else null
             if (cachedFromDisk != null) {
                 cachedChannels = cachedFromDisk.channels
                 cachedGroupedChannels = buildGroupedChannels(cachedFromDisk.channels)
-                cachedNowNext = ConcurrentHashMap(cachedFromDisk.nowNext)
+                if (cachedFromDisk.nowNext.isNotEmpty()) {
+                    cachedNowNext = ConcurrentHashMap(cachedFromDisk.nowNext)
+                }
                 cachedPlaylistAt = cachedFromDisk.loadedAtEpochMs
                 cachedEpgAt = cachedFromDisk.loadedAtEpochMs
                 reDeriveCachedNowNext(cachedFromDisk.channels.asSequence().map { it.id }.toSet())
             }
 
-            val channels = if (!effectiveForcePlaylistReload && (cachedChannels.isNotEmpty() || deferNetworkForPlayback)) {
+            // Immediately surface the old cached channels while a forced or stale reload downloads.
+            val playlistIsStale = cachedChannels.isNotEmpty() &&
+                (cachedPlaylistAt <= 0L || now - cachedPlaylistAt >= playlistCacheMs)
+            val shouldReloadPlaylist = !deferNetworkForPlayback &&
+                (effectiveForcePlaylistReload || cachedChannels.isEmpty() || playlistIsStale)
+
+            if (shouldReloadPlaylist && cachedChannels.isNotEmpty()) {
+                runCatching { onChannelsReady(cachedChannels) }
+                onProgress(
+                    IptvLoadProgress(
+                        "Showing cached playlist (${cachedChannels.size} channels) while refreshing...",
+                        10
+                    )
+                )
+            }
+
+            var playlistReloadSucceeded = false
+            val channels = if (!shouldReloadPlaylist) {
                 val isFresh = now - cachedPlaylistAt < playlistCacheMs
                 onProgress(
                     IptvLoadProgress(
@@ -1471,45 +1508,69 @@ class IptvRepository @Inject constructor(
                 )
                 cachedChannels
             } else {
-                coroutineScope {
+                val previousChannels = cachedChannels
+                val hadCachedChannels = previousChannels.isNotEmpty()
+                val anyFreshPlaylist = AtomicBoolean(false)
+                val downloaded = coroutineScope {
                     val aggregatedChannels = java.util.Collections.synchronizedList(mutableListOf<IptvChannel>())
                     activePlaylists.map { playlist ->
                         async {
-                            val playlistChannels = fetchChannelsForPlaylistWithRetries(
-                                playlist = playlist,
-                                onProgress = onProgress,
-                                forceNetwork = effectiveForcePlaylistReload,
-                                backgroundPriority = backgroundPriority
-                            ).map { channel ->
+                            val playlistAttempt = runCatching {
+                                fetchChannelsForPlaylistWithRetries(
+                                    playlist = playlist,
+                                    onProgress = onProgress,
+                                    forceNetwork = effectiveForcePlaylistReload || playlistIsStale,
+                                    backgroundPriority = backgroundPriority
+                                )
+                            }
+                            playlistAttempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+                            val fetchedChannels = playlistAttempt.getOrDefault(emptyList()).map { channel ->
                                 channel.copy(
                                     id = "${playlist.id}:${channel.id}",
                                     group = channel.group
                                 )
                             }
-                            if (playlistChannels.isNotEmpty()) {
+                            val playlistChannels = if (fetchedChannels.isNotEmpty()) {
+                                anyFreshPlaylist.set(true)
+                                fetchedChannels
+                            } else {
+                                // Keep this playlist's previously cached channels if it transiently failed.
+                                previousChannels.filter { it.id.startsWith("${playlist.id}:") }
+                            }
+                            // Progressive partial emit only on cold load (no prior cache),
+                            // so multi-playlist reloads never temporarily drop playlists.
+                            if (playlistChannels.isNotEmpty() && !hadCachedChannels) {
                                 aggregatedChannels += playlistChannels
                                 runCatching { onChannelsReady(aggregatedChannels.toList()) }
                             }
                             playlistChannels
                         }
                     }.awaitAll().flatten()
-                }.also {
-                    cachedChannels = it
-                    cachedGroupedChannels = buildGroupedChannels(it)
+                }
+                if (anyFreshPlaylist.get() && downloaded.isNotEmpty()) {
+                    cachedChannels = downloaded
+                    cachedGroupedChannels = buildGroupedChannels(downloaded)
                     cachedPlaylistAt = System.currentTimeMillis()
+                    playlistReloadSucceeded = true
+                    _playlistRevision.value += 1L
+                    downloaded
+                } else {
+                    // Keep old cached playlist and its original cachedPlaylistAt intact
+                    // when reload returns empty or fails, so future opens retry cleanly.
+                    previousChannels
                 }
             }
 
             // Publish channels immediately so the UI can show them while EPG loads.
             // Uses cached nowNext if available to paint initial EPG state.
             runCatching { onChannelsReady(channels) }
-            if ((effectiveForcePlaylistReload || cachedFromDisk == null) && channels.isNotEmpty()) {
+            if (playlistReloadSucceeded && channels.isNotEmpty()) {
                 val immediateNowNext = reDeriveCachedNowNext(channels.asSequence().map { it.id }.toSet()).orEmpty()
                 writeCache(
                     config = config,
                     channels = channels,
                     nowNext = immediateNowNext,
-                    loadedAtMs = System.currentTimeMillis()
+                    loadedAtMs = cachedPlaylistAt
                 )
             }
 
@@ -1825,12 +1886,15 @@ class IptvRepository @Inject constructor(
                 epgWarning = epgWarning,
                 loadedAt = loadedAtInstant
             ).also {
-                if (effectiveForcePlaylistReload || effectiveForceEpgReload || (cachedFromDisk == null && channels.isNotEmpty()) || epgUpdated) {
+                // Only write playlist cache when playlist actually refreshed or EPG updated,
+                // and ALWAYS preserve cachedPlaylistAt so EPG refreshes never mask a stale playlist.
+                if (playlistReloadSucceeded || (cachedFromDisk == null && channels.isNotEmpty()) || epgUpdated) {
+                    val persistedLoadedAt = if (cachedPlaylistAt > 0L) cachedPlaylistAt else System.currentTimeMillis()
                     writeCache(
                         config = config,
                         channels = channels,
                         nowNext = nowNext,
-                        loadedAtMs = System.currentTimeMillis()
+                        loadedAtMs = persistedLoadedAt
                     )
                 }
                 onProgress(IptvLoadProgress("Loaded ${channels.size} channels", 100))
@@ -2408,6 +2472,7 @@ class IptvRepository @Inject constructor(
             cachedChannels = channels
             cachedGroupedChannels = buildGroupedChannels(channels)
             cachedPlaylistAt = System.currentTimeMillis()
+            _playlistRevision.value += 1L
             if (stalkerApi != null) {
                 cachedStalkerApi = stalkerApi
             }
@@ -3372,13 +3437,19 @@ class IptvRepository @Inject constructor(
             forceRefresh: Boolean,
             backgroundPriority: Boolean = false
         ): ResolverCatalogIndex {
-            // Fast path: check in-memory cache (no lock needed)
+            // Fast path: check in-memory cache (no lock needed).
+            // Serve fresh or stale in-memory catalog immediately for lookups and
+            // refresh stale data in the background so playback never blocks.
             val now = System.currentTimeMillis()
             val inMem = catalogMemory[providerKey]
-            if (!forceRefresh && inMem != null && now - inMem.createdAtMs < catalogTtlMs) return inMem
+            if (!forceRefresh && inMem != null) {
+                if (now - inMem.createdAtMs >= catalogTtlMs && allowNetwork && !playbackPriorityController.isPlaybackActiveNow) {
+                    scheduleSeriesCatalogBackgroundRefresh(providerKey, creds)
+                }
+                return inMem
+            }
 
             if (!allowNetwork) {
-                if (inMem != null) return inMem
                 // Try SharedPreferences for stale data
                 val persistedRaw = runCatching { prefs.getString(catalogPrefKey(providerKey), null) }.getOrNull()
                 if (!persistedRaw.isNullOrBlank()) {
@@ -3390,6 +3461,24 @@ class IptvRepository @Inject constructor(
                     }
                 }
                 return ResolverCatalogIndex(now, emptyList(), emptyMap(), emptyMap(), emptyMap(), emptyMap())
+            }
+
+            // If we have a persisted catalog on disk (even stale) and this is a
+            // lookup (not an explicit forceRefresh), return it immediately and
+            // refresh asynchronously in the background.
+            if (!forceRefresh) {
+                val persistedRaw = runCatching { prefs.getString(catalogPrefKey(providerKey), null) }.getOrNull()
+                if (!persistedRaw.isNullOrBlank()) {
+                    val persisted = runCatching { gson.fromJson(persistedRaw, ResolverPersistedCatalog::class.java) }.getOrNull()
+                    if (persisted != null && persisted.entries.isNotEmpty()) {
+                        val built = buildCatalogIndex(persisted.createdAtMs, persisted.entries)
+                        catalogMemory[providerKey] = built
+                        if (now - persisted.createdAtMs >= catalogTtlMs && !playbackPriorityController.isPlaybackActiveNow) {
+                            scheduleSeriesCatalogBackgroundRefresh(providerKey, creds)
+                        }
+                        return built
+                    }
+                }
             }
 
             // Serialize catalog builds — only one thread does the expensive work,
@@ -3483,6 +3572,28 @@ class IptvRepository @Inject constructor(
                 lockBlock()
             } else {
                 withContext(kotlinx.coroutines.NonCancellable) { lockBlock() }
+            }
+        }
+
+        private fun scheduleSeriesCatalogBackgroundRefresh(
+            providerKey: String,
+            creds: XtreamCredentials
+        ) {
+            if (!seriesCatalogRefreshInFlight.compareAndSet(false, true)) return
+            iptvCacheScope.launch {
+                try {
+                    runCatching {
+                        loadCatalog(
+                            providerKey = providerKey,
+                            creds = creds,
+                            allowNetwork = true,
+                            forceRefresh = true,
+                            backgroundPriority = true
+                        )
+                    }
+                } finally {
+                    seriesCatalogRefreshInFlight.set(false)
+                }
             }
         }
 
@@ -4413,7 +4524,41 @@ class IptvRepository @Inject constructor(
         TypeToken.getParameterized(XtreamDiskCache::class.java, XtreamSeriesItem::class.java).type
     }
 
-    // ── Restructured load methods: disk cache + non-blocking network ─────
+    private fun scheduleXtreamVodRefresh(creds: XtreamCredentials) {
+        if (!vodRefreshInFlight.compareAndSet(false, true)) return
+        iptvCacheScope.launch {
+            try {
+                runCatching {
+                    loadXtreamVodStreams(
+                        creds = creds,
+                        forceNetwork = true,
+                        backgroundPriority = true
+                    )
+                }
+            } finally {
+                vodRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    private fun scheduleXtreamSeriesRefresh(creds: XtreamCredentials) {
+        if (!seriesRefreshInFlight.compareAndSet(false, true)) return
+        iptvCacheScope.launch {
+            try {
+                runCatching {
+                    loadXtreamSeriesList(
+                        creds = creds,
+                        forceNetwork = true,
+                        backgroundPriority = true
+                    )
+                }
+            } finally {
+                seriesRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    // ── Restructured load methods: stale-while-revalidate + atomic swap ──
 
     private suspend fun loadXtreamVodStreams(
         creds: XtreamCredentials,
@@ -4425,21 +4570,31 @@ class IptvRepository @Inject constructor(
             // 1. Fast check: in-memory cache (no lock needed, fields are @Volatile)
             ensureXtreamVodCacheOwnership(creds)
             val now = System.currentTimeMillis()
-            if (!forceNetwork && cachedXtreamVodStreams.isNotEmpty() && now - xtreamVodLoadedAtMs < xtreamVodCacheMs) {
-                if (cachedVodIdIndex?.items !== cachedXtreamVodStreams) {
-                    cachedVodIdIndex = buildVodIdIndex(cachedXtreamVodStreams)
+            val currentInMem = cachedXtreamVodStreams
+            if (!forceNetwork && currentInMem.isNotEmpty()) {
+                if (cachedVodIdIndex?.items !== currentInMem) {
+                    cachedVodIdIndex = buildVodIdIndex(currentInMem)
                 }
-                return@withContext cachedXtreamVodStreams
+                // Stale-while-revalidate: serve old cached streams immediately
+                // and refresh in the background without blocking playback.
+                if (now - xtreamVodLoadedAtMs >= xtreamVodCacheMs && !playbackPriorityController.isPlaybackActiveNow) {
+                    scheduleXtreamVodRefresh(creds)
+                }
+                return@withContext currentInMem
             }
 
             // 2. Check disk cache (fast — reading a file, not a network call)
             val diskFile = vodDiskCacheFile(creds)
             val diskCache: XtreamDiskCache<XtreamVodStream>? = if (forceNetwork) null else readDiskCache(diskFile, vodDiskCacheType)
-            if (diskCache != null && diskCache.items.isNotEmpty() && now - diskCache.savedAtMs < xtreamVodCacheMs) {
-                System.err.println("[VOD-Cache] Loaded ${diskCache.items.size} VOD streams from disk cache (age ${(now - diskCache.savedAtMs) / 1000}s)")
+            if (diskCache != null && diskCache.items.isNotEmpty()) {
+                val isFresh = now - diskCache.savedAtMs < xtreamVodCacheMs
+                System.err.println("[VOD-Cache] Loaded ${diskCache.items.size} VOD streams from disk cache (age ${(now - diskCache.savedAtMs) / 1000}s, fresh=$isFresh)")
                 cachedXtreamVodStreams = diskCache.items
                 xtreamVodLoadedAtMs = diskCache.savedAtMs
                 cachedVodIdIndex = buildVodIdIndex(diskCache.items)
+                if (!isFresh && !playbackPriorityController.isPlaybackActiveNow) {
+                    scheduleXtreamVodRefresh(creds)
+                }
                 return@withContext diskCache.items
             }
 
@@ -4447,7 +4602,8 @@ class IptvRepository @Inject constructor(
                 playbackPriorityController.ensurePlaybackIdle()
             }
 
-            // 3. Download from network — NO mutex held during download
+            // 3. Download from network — NO mutex held during download,
+            // existing memory/disk cache continues serving lookups until swap.
             System.err.println("[VOD-Cache] Downloading VOD streams from network...")
             val downloadStart = System.currentTimeMillis()
             val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_vod_streams"
@@ -4462,17 +4618,27 @@ class IptvRepository @Inject constructor(
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${vod.size} VOD streams in ${elapsed}ms")
 
-            // 4. Swap into memory cache
+            // 4. Atomically swap into memory cache only after successful download
             if (vod.isNotEmpty()) {
                 val writeTime = System.currentTimeMillis()
                 cachedXtreamVodStreams = vod
                 xtreamVodLoadedAtMs = writeTime
                 cachedVodIdIndex = buildVodIdIndex(vod)
-                // 5. Persist to disk in background
+                cachedVodIndex = null
+                if (forceNetwork) {
+                    clearIptvMovieSourceCache()
+                }
+                // 5. Persist to disk (overwrites previous file atomically via .tmp rename)
                 runCatching { writeDiskCache(diskFile, writeTime, vod) }
                 System.err.println("[VOD-Cache] Saved VOD streams to disk cache")
-            } else if (diskCache != null && diskCache.items.isNotEmpty()) {
-                // Network returned empty — use stale disk cache
+                return@withContext vod
+            }
+
+            // Network returned empty — keep whatever old cache we had
+            if (cachedXtreamVodStreams.isNotEmpty()) {
+                return@withContext cachedXtreamVodStreams
+            }
+            if (diskCache != null && diskCache.items.isNotEmpty()) {
                 System.err.println("[VOD-Cache] Network returned empty, using stale disk cache (${diskCache.items.size} items)")
                 cachedXtreamVodStreams = diskCache.items
                 xtreamVodLoadedAtMs = diskCache.savedAtMs
@@ -4514,20 +4680,28 @@ class IptvRepository @Inject constructor(
         backgroundPriority: Boolean = false
     ): List<XtreamSeriesItem> {
         return withContext(Dispatchers.IO) {
-            // 1. Fast check: in-memory cache
+            // 1. Fast check: in-memory cache (stale-while-revalidate)
             ensureXtreamVodCacheOwnership(creds)
             val now = System.currentTimeMillis()
-            if (!forceNetwork && cachedXtreamSeries.isNotEmpty() && now - xtreamSeriesLoadedAtMs < xtreamVodCacheMs) {
-                return@withContext cachedXtreamSeries
+            val currentInMem = cachedXtreamSeries
+            if (!forceNetwork && currentInMem.isNotEmpty()) {
+                if (now - xtreamSeriesLoadedAtMs >= xtreamVodCacheMs && !playbackPriorityController.isPlaybackActiveNow) {
+                    scheduleXtreamSeriesRefresh(creds)
+                }
+                return@withContext currentInMem
             }
 
             // 2. Check disk cache
             val diskFile = seriesDiskCacheFile(creds)
             val diskCache: XtreamDiskCache<XtreamSeriesItem>? = if (forceNetwork) null else readDiskCache(diskFile, seriesDiskCacheType)
-            if (diskCache != null && diskCache.items.isNotEmpty() && now - diskCache.savedAtMs < xtreamVodCacheMs) {
-                System.err.println("[VOD-Cache] Loaded ${diskCache.items.size} series from disk cache (age ${(now - diskCache.savedAtMs) / 1000}s)")
+            if (diskCache != null && diskCache.items.isNotEmpty()) {
+                val isFresh = now - diskCache.savedAtMs < xtreamVodCacheMs
+                System.err.println("[VOD-Cache] Loaded ${diskCache.items.size} series from disk cache (age ${(now - diskCache.savedAtMs) / 1000}s, fresh=$isFresh)")
                 cachedXtreamSeries = diskCache.items
                 xtreamSeriesLoadedAtMs = diskCache.savedAtMs
+                if (!isFresh && !playbackPriorityController.isPlaybackActiveNow) {
+                    scheduleXtreamSeriesRefresh(creds)
+                }
                 return@withContext diskCache.items
             }
 
@@ -4535,7 +4709,7 @@ class IptvRepository @Inject constructor(
                 playbackPriorityController.ensurePlaybackIdle()
             }
 
-            // 3. Download from network — NO mutex held
+            // 3. Download from network — NO mutex held, old cache stays active
             System.err.println("[VOD-Cache] Downloading series list from network...")
             val downloadStart = System.currentTimeMillis()
             val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_series"
@@ -4550,15 +4724,22 @@ class IptvRepository @Inject constructor(
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${series.size} series in ${elapsed}ms")
 
-            // 4. Swap into memory cache
+            // 4. Atomically swap into memory cache only after successful download
             if (series.isNotEmpty()) {
                 val writeTime = System.currentTimeMillis()
                 cachedXtreamSeries = series
                 xtreamSeriesLoadedAtMs = writeTime
-                // 5. Persist to disk
+                // 5. Persist to disk (atomic .tmp rename)
                 runCatching { writeDiskCache(diskFile, writeTime, series) }
                 System.err.println("[VOD-Cache] Saved series list to disk cache")
-            } else if (diskCache != null && diskCache.items.isNotEmpty()) {
+                return@withContext series
+            }
+
+            // Network returned empty — keep whatever old cache we had
+            if (cachedXtreamSeries.isNotEmpty()) {
+                return@withContext cachedXtreamSeries
+            }
+            if (diskCache != null && diskCache.items.isNotEmpty()) {
                 System.err.println("[VOD-Cache] Network returned empty, using stale disk cache (${diskCache.items.size} items)")
                 cachedXtreamSeries = diskCache.items
                 xtreamSeriesLoadedAtMs = diskCache.savedAtMs
@@ -7610,6 +7791,21 @@ class IptvRepository @Inject constructor(
             .joinToString("") { "%02x".format(it) }
     }
 
+    private fun atomicWriteBytes(target: File, bytes: ByteArray) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(parent, "${target.name}.tmp")
+        java.io.FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
     private fun writeCache(
         config: IptvConfig,
         channels: List<IptvChannel>,
@@ -7635,7 +7831,7 @@ class IptvRepository @Inject constructor(
                     .distinct()
                     .toList()
             )
-            channelCacheFile().writeBytes(gzipBytes(gson.toJson(channelPayload)))
+            atomicWriteBytes(channelCacheFile(), gzipBytes(gson.toJson(channelPayload)))
 
             val channelsById = compactChannels.associateBy { it.id }
             val compactNowNext = nowNext
@@ -7677,7 +7873,7 @@ class IptvRepository @Inject constructor(
             )
             val compressed = gzipBytes(gson.toJson(payload))
             if (compressed.size <= MAX_IPTV_CACHE_BYTES) {
-                cacheFile().writeBytes(compressed)
+                atomicWriteBytes(cacheFile(), compressed)
             } else {
                 val reducedPayload = payload.copy(
                     nowNext = compactNowNext.mapValues { (channelId, value) ->
@@ -7695,10 +7891,10 @@ class IptvRepository @Inject constructor(
                 )
                 val reduced = gzipBytes(gson.toJson(reducedPayload))
                 if (reduced.size <= MAX_IPTV_CACHE_BYTES) {
-                    cacheFile().writeBytes(reduced)
+                    atomicWriteBytes(cacheFile(), reduced)
                 } else {
                     // Final fallback: keep a fast warm-start playlist even if the guide slice is too large.
-                    cacheFile().writeBytes(gzipBytes(gson.toJson(payload.copy(nowNext = emptyMap()))))
+                    atomicWriteBytes(cacheFile(), gzipBytes(gson.toJson(payload.copy(nowNext = emptyMap()))))
                 }
             }
         }

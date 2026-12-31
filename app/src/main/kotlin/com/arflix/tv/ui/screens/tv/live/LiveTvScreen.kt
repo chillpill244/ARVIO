@@ -400,14 +400,16 @@ fun LiveTvScreen(
             (viewModel.cachedEnrichedChannels as? EnrichedChannels) ?: EnrichedChannels.Empty
         )
     }
-    LaunchedEffect(state.snapshot.channels) {
+    LaunchedEffect(state.snapshot.channels, state.snapshot.loadedAt) {
         val snapshot = state.snapshot.channels
         if (snapshot.isEmpty()) {
             enrichedState.value = EnrichedChannels.Empty
             return@LaunchedEffect
         }
-        // Skip re-enrichment if we already have a cache for the same playlist.
-        val signature = "${snapshot.size}:${snapshot.firstOrNull()?.id}:${snapshot.lastOrNull()?.id}"
+        // Include loadedAt + middle channel id + list identity hash so updated playlists
+        // with the same count and boundary IDs never reuse stale enriched channels.
+        val midId = snapshot[snapshot.size / 2].id
+        val signature = "${snapshot.size}:${state.snapshot.loadedAt.toEpochMilli()}:${snapshot.firstOrNull()?.id}:$midId:${snapshot.lastOrNull()?.id}"
         if (viewModel.cachedChannelsSignature == signature &&
             viewModel.cachedEnrichedChannels is EnrichedChannels
         ) {

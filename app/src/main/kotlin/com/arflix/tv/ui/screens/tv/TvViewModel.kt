@@ -143,8 +143,12 @@ class TvViewModel @Inject constructor(
         else -> "gte_50k"
     }
 
+    private var lastObservedPlaylistRevision: Long = 0L
+
     init {
+        lastObservedPlaylistRevision = iptvRepository.playlistRevision.value
         observeConfigAndFavorites()
+        observePlaylistRevision()
         observeTvSession()
         observePlaybackPriority()
         viewModelScope.launch {
@@ -179,14 +183,47 @@ class TvViewModel @Inject constructor(
                     )
                 )
                 warmXtreamVodCache()
-                val needsChannelReload = config.m3uUrl.isNotBlank() && cached.channels.isEmpty()
+                val hasAnyConfig = config.m3uUrl.isNotBlank() ||
+                    config.stalkerPortalUrl.isNotBlank() ||
+                    config.playlists.any { it.enabled && it.m3uUrl.isNotBlank() }
+                val needsChannelReload = hasAnyConfig && cached.channels.isEmpty()
                 if (needsChannelReload) {
                     refresh(force = true, showLoading = false, forceEpg = false)
                 } else if (iptvRepository.isSnapshotStale(cached)) {
-                    refresh(force = false, showLoading = false, forceEpg = false)
+                    refresh(force = true, showLoading = false, forceEpg = false)
                 }
             } else {
                 refresh(force = false, showLoading = false, forceEpg = false)
+            }
+        }
+    }
+
+    private fun observePlaylistRevision() {
+        viewModelScope.launch {
+            iptvRepository.playlistRevision.collect { rev ->
+                if (rev <= lastObservedPlaylistRevision) return@collect
+                lastObservedPlaylistRevision = rev
+                // Another caller (e.g., SettingsViewModel refresh) swapped in a fresh
+                // playlist in IptvRepository — immediately reflect it in TV channels UI.
+                val fresh = iptvRepository.getMemoryCachedSnapshot() ?: return@collect
+                if (fresh.channels.isEmpty()) return@collect
+                cachedEnrichedChannels = null
+                cachedChannelsSignature = null
+                val current = _uiState.value.snapshot
+                setUiState(
+                    _uiState.value.copy(
+                        isLoading = false,
+                        error = null,
+                        snapshot = fresh.copy(
+                            favoriteGroups = current.favoriteGroups.ifEmpty { fresh.favoriteGroups },
+                            favoriteChannels = current.favoriteChannels.ifEmpty { fresh.favoriteChannels },
+                            hiddenGroups = current.hiddenGroups.ifEmpty { fresh.hiddenGroups },
+                            groupOrder = current.groupOrder.ifEmpty { fresh.groupOrder }
+                        ),
+                        loadingMessage = null,
+                        loadingPercent = 0
+                    )
+                )
             }
         }
     }
@@ -241,10 +278,14 @@ class TvViewModel @Inject constructor(
                 // Auto-heal cases where the app has IPTV config but an empty in-memory snapshot.
                 if (hasAnyIptvConfig && snapshot.channels.isEmpty() && refreshJob?.isActive != true) {
                     refresh(force = false, showLoading = false)
-                } else if (configChanged && refreshJob?.isActive != true) {
+                } else if (configChanged) {
                     cachedEnrichedChannels = null
                     cachedChannelsSignature = null
-                    refresh(force = true, showLoading = false, forceEpg = false)
+                    if (refreshJob?.isActive == true) {
+                        pendingForcedReload = true
+                    } else {
+                        refresh(force = true, showLoading = false, forceEpg = false)
+                    }
                 }
             }
         }

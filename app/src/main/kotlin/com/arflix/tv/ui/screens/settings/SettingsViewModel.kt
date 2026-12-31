@@ -2041,14 +2041,9 @@ class SettingsViewModel @Inject constructor(
 
             iptvLoadJob = launch {
             _uiState.value = _uiState.value.copy(isIptvLoading = true, iptvError = null)
-            // When the user explicitly forces a refresh (Settings → Refresh
-            // IPTV), nuke every IPTV-side cache before reloading so the
-            // snapshot + warm-up below go all the way back to the provider.
-            // Auto-triggered refreshes (force=false) keep their soft TTL
-            // behavior.
-            if (force) {
-                runCatching { iptvRepository.purgeAllIptvSourceCaches() }
-            }
+            // Keep existing in-memory and disk caches alive while reloading so
+            // live channels and VOD/series stream lookups continue serving from
+            // the old cached playlist until the fresh playlist finishes and swaps in.
             runCatching {
                 val snapshot = iptvRepository.loadSnapshot(
                     forcePlaylistReload = force,
