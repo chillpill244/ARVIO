@@ -128,6 +128,7 @@ class HomeViewModel @Inject constructor(
     private val homeServerRepository: HomeServerRepository,
     private val watchHistoryRepository: WatchHistoryRepository,
     private val watchlistRepository: WatchlistRepository,
+    private val releaseCalendarRepository: com.arflix.tv.data.repository.ReleaseCalendarRepository,
     private val cloudSyncRepository: CloudSyncRepository,
     private val launcherContinueWatchingRepository: LauncherContinueWatchingRepository,
     private val realtimeSyncManager: com.arflix.tv.data.repository.RealtimeSyncManager,
@@ -1855,7 +1856,41 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    private var comingUpJob: Job? = null
+
+    private fun loadComingUpRowInBackground() {
+        comingUpJob?.cancel()
+        comingUpJob = viewModelScope.launch(Dispatchers.IO) {
+            val today = java.time.LocalDate.now()
+            val period = com.arflix.tv.data.model.CalendarPeriod(today, today.plusDays(30))
+            val snap = runCatching { releaseCalendarRepository.loadPeriod(period, forceRefresh = false) }.getOrNull()
+                ?: return@launch
+            val items = snap.entries
+                .filter { !snap.watched.isWatched(it) }
+                .distinctBy { it.media.mediaType to it.media.id }
+                .take(20)
+                .map { release ->
+                    val label = if (release.kind == com.arflix.tv.data.model.CalendarReleaseKind.EPISODE) {
+                        "S${release.seasonNumber} E${release.episodeNumber} · ${release.date.month.name.take(3).lowercase().replaceFirstChar { it.uppercase() }} ${release.date.dayOfMonth}"
+                    } else {
+                        "${release.date.month.name.take(3).lowercase().replaceFirstChar { it.uppercase() }} ${release.date.dayOfMonth}"
+                    }
+                    release.media.copy(
+                        subtitle = label,
+                        backdrop = release.stillUrl ?: release.media.backdrop
+                    )
+                }
+            if (items.isEmpty()) return@launch
+            val comingUpCategory = Category(id = "coming_up", title = "Coming Up", items = items)
+            val current = _uiState.value.categories.filterNot { it.id == "coming_up" }.toMutableList()
+            val insertAt = (current.indexOfFirst { it.id == "continue_watching" } + 1).coerceIn(0, current.size)
+            current.add(insertAt, comingUpCategory)
+            _uiState.value = _uiState.value.copy(categories = current)
+        }
+    }
+
     private fun loadHomeData() {
+        loadComingUpRowInBackground()
         loadHomeJob?.cancel()
         val requestId = ++loadHomeRequestId
         loadHomeJob = viewModelScope.launch loadHome@{

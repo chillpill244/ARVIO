@@ -57,8 +57,9 @@ internal object CollectionTemplateManifest {
         entryForCatalog(catalogId)?.listMetadata.orEmpty()
 
     fun isValidCollectionConfig(config: CatalogConfig): Boolean = when (config.kind) {
-        CatalogKind.COLLECTION -> entryForCatalog(config.id) != null
-        CatalogKind.COLLECTION_RAIL -> config.id in ArvioCollections.railIds
+        CatalogKind.COLLECTION -> entryForCatalog(config.id) != null ||
+            (CustomCollections.isCustom(config) && config.collectionSources.isNotEmpty())
+        CatalogKind.COLLECTION_RAIL -> config.id in ArvioCollections.railIds || CustomCollections.isCustom(config)
         else -> true
     }
 

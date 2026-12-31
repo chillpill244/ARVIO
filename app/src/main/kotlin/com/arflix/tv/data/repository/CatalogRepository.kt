@@ -359,7 +359,8 @@ class CatalogRepository @Inject constructor(
         val defaultIds = defaultRows.map { it.id }.toSet()
         val existing = ArvioCollections.withoutTiles(getCatalogs()).mapNotNull { cfg ->
             if ((cfg.kind == CatalogKind.COLLECTION || cfg.kind == CatalogKind.COLLECTION_RAIL) &&
-                !defaultIds.contains(cfg.id)
+                !defaultIds.contains(cfg.id) &&
+                !CustomCollections.isCustom(cfg)
             ) {
                 return@mapNotNull null
             }
@@ -703,6 +704,20 @@ class CatalogRepository @Inject constructor(
     }
 
     suspend fun addCustomCatalog(rawUrl: String): Result<CatalogConfig> {
+        val trimmed = rawUrl.trim()
+        // First support importing any custom collection JSON pack URL directly!
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            val validation = validateCatalogUrl(trimmed)
+            if (!validation.isValid || trimmed.lowercase().contains(".json") || trimmed.lowercase().contains("raw.githubusercontent.com")) {
+                val imported = importCustomCollections(trimmed)
+                if (imported.isSuccess) return imported
+                if (!validation.isValid) {
+                    return Result.failure(
+                        imported.exceptionOrNull() ?: IllegalArgumentException(validation.error ?: "Invalid URL")
+                    )
+                }
+            }
+        }
         val validation = validateCatalogUrl(rawUrl)
         if (!validation.isValid || validation.normalizedUrl == null || validation.sourceType == null) {
             return Result.failure(IllegalArgumentException(validation.error ?: "Invalid URL"))
@@ -730,6 +745,31 @@ class CatalogRepository @Inject constructor(
         current.add(0, newCatalog)
         saveCatalogs(current)
         return Result.success(newCatalog)
+    }
+
+    suspend fun importCustomCollections(rawUrl: String): Result<CatalogConfig> {
+        val body = fetchUrl(rawUrl.trim())
+            ?: return Result.failure(IllegalArgumentException("Could not download URL"))
+        if (!CustomCollections.looksLikeCollections(body)) {
+            return Result.failure(IllegalArgumentException("URL is not a collections JSON pack"))
+        }
+        val rails = CustomCollections.parse(body, rawUrl.trim()).getOrElse {
+            return Result.failure(it)
+        }
+        val importedCatalogs = CustomCollections.catalogs(rails)
+        val merged = CustomCollections.merge(getCatalogs(), importedCatalogs)
+        saveCatalogs(merged)
+        val firstRail = importedCatalogs.firstOrNull { it.kind == CatalogKind.COLLECTION_RAIL }
+            ?: importedCatalogs.first()
+        return Result.success(firstRail.copy(title = "${firstRail.packName ?: firstRail.title} (${rails.size} rows)"))
+    }
+
+    suspend fun removeCollectionPack(packId: String): Boolean {
+        val current = getCatalogs()
+        val updated = current.filterNot { it.packId == packId }
+        if (updated.size == current.size) return false
+        saveCatalogs(updated)
+        return true
     }
 
     suspend fun updateCustomCatalog(catalogId: String, rawUrl: String): Result<CatalogConfig> {

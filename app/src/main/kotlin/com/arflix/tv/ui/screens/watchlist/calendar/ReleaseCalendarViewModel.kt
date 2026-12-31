@@ -10,6 +10,7 @@ import com.arflix.tv.data.model.ReleaseCalendarSource
 import com.arflix.tv.data.model.asPeriod
 import com.arflix.tv.data.model.calendarAgenda
 import com.arflix.tv.data.model.calendarUpcomingPeriod
+import com.arflix.tv.data.repository.CalendarReminderRepository
 import com.arflix.tv.data.repository.ReleaseCalendarRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
@@ -38,7 +39,8 @@ data class ReleaseCalendarUiState(
     val watched: CalendarWatched = CalendarWatched(),
     val isLoading: Boolean = false,
     val warnings: List<String> = emptyList(),
-    val hasLoadedOnce: Boolean = false
+    val hasLoadedOnce: Boolean = false,
+    val followedKeys: Set<String> = emptySet()
 ) {
     val hasFilter: Boolean
         get() = selectedSourceId != ReleaseCalendarSource.ALL.id || typeFilter != null || hideWatched
@@ -80,13 +82,42 @@ data class ReleaseCalendarUiState(
 
 @HiltViewModel
 class ReleaseCalendarViewModel @Inject constructor(
-    private val calendarRepository: ReleaseCalendarRepository
+    private val calendarRepository: ReleaseCalendarRepository,
+    private val reminderRepository: CalendarReminderRepository
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ReleaseCalendarUiState())
     val uiState: StateFlow<ReleaseCalendarUiState> = _uiState.asStateFlow()
 
     private var upcomingJob: Job? = null
     private var monthJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            runCatching { reminderRepository.getFollowedKeys() }.getOrNull()?.let { keys ->
+                _uiState.update { it.copy(followedKeys = keys) }
+            }
+        }
+    }
+
+    fun isFollowed(mediaType: MediaType, mediaId: Int): Boolean =
+        reminderRepository.titleKey(mediaType, mediaId) in _uiState.value.followedKeys
+
+    fun toggleReminder(release: CalendarRelease) {
+        viewModelScope.launch {
+            val allKnown = (_uiState.value.upcomingEntries + _uiState.value.monthEntries).distinctBy { it.id }
+            val followed = reminderRepository.toggleFollow(
+                mediaType = release.media.mediaType,
+                mediaId = release.media.id,
+                title = release.media.title,
+                upcomingReleases = allKnown
+            )
+            val key = reminderRepository.titleKey(release.media.mediaType, release.media.id)
+            _uiState.update { state ->
+                val nextKeys = if (followed) state.followedKeys + key else state.followedKeys - key
+                state.copy(followedKeys = nextKeys)
+            }
+        }
+    }
 
     fun ensureLoaded(forceRefresh: Boolean = false) {
         val state = _uiState.value

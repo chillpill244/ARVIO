@@ -80,6 +80,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -182,6 +183,25 @@ private fun BestForDeviceCard(
                     }
                 }
             }
+        }
+        // Score badge showing the SmartStream rank score
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(accent.copy(alpha = 0.2f))
+                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 7.dp, vertical = 3.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "${Math.round(pick.score)}",
+                style = ArflixTypography.caption.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = accent,
+                maxLines = 1
+            )
         }
         Icon(
             imageVector = Icons.Default.PlayArrow,
@@ -418,8 +438,27 @@ fun StreamSelector(
             .map { it.stream }
     }
 
-    // Filter streams by selected tab
-    val filteredStreams = remember(sortedStreams, selectedTabIndex, addonTabs) {
+    // Quick filter chips: All, 4K, HDR/DV, Cached, Multi, EN
+    var selectedQuickFilter by remember { mutableStateOf("All") }
+    val streamMetaByKey = remember(streams) {
+        streams.associate { s ->
+            val key = "${s.url.orEmpty()}|${s.source}"
+            key to com.arflix.tv.util.smartstream.StreamMetadataParser.parse(s)
+        }
+    }
+    fun matchesQuickFilter(stream: StreamSource, filter: String): Boolean {
+        if (filter == "All") return true
+        val meta = streamMetaByKey["${stream.url.orEmpty()}|${stream.source}"] ?: return false
+        return when (filter) {
+            "4K" -> meta.resolution == com.arflix.tv.util.smartstream.SmartResolution.UHD4K
+            "HDR/DV" -> meta.hdr != null
+            "Cached" -> meta.instant == com.arflix.tv.util.smartstream.SmartInstant.YES
+            "Multi" -> meta.isMultiLang
+            "EN" -> meta.isEnglish || meta.isMultiLang
+            else -> true
+        }
+    }
+    val tabFilteredStreams = remember(sortedStreams, selectedTabIndex, addonTabs) {
         if (selectedTabIndex == 0) {
             sortedStreams // All sources
         } else {
@@ -428,6 +467,23 @@ fun StreamSelector(
                 sourceTabId(it) == selectedAddonId
             }
         }
+    }
+    val quickFilterOptions = remember(tabFilteredStreams, streamMetaByKey) {
+        val candidates = listOf("All", "4K", "HDR/DV", "Cached", "Multi", "EN")
+        candidates.mapNotNull { chip ->
+            val count = if (chip == "All") tabFilteredStreams.size else tabFilteredStreams.count { matchesQuickFilter(it, chip) }
+            if (chip == "All" || count > 0) chip to count else null
+        }
+    }
+    LaunchedEffect(quickFilterOptions) {
+        if (quickFilterOptions.none { it.first == selectedQuickFilter }) {
+            selectedQuickFilter = "All"
+        }
+    }
+    // Filter streams by selected tab + quick filter chip
+    val filteredStreams = remember(tabFilteredStreams, selectedQuickFilter, streamMetaByKey) {
+        if (selectedQuickFilter == "All") tabFilteredStreams
+        else tabFilteredStreams.filter { matchesQuickFilter(it, selectedQuickFilter) }
     }
 
     // Group streams by addon for display
@@ -689,6 +745,58 @@ fun StreamSelector(
                         )
                     }
 
+                    // Quick filter chips (4K, HDR/DV, Cached, Multi, EN)
+                    if (quickFilterOptions.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            quickFilterOptions.forEach { (chip, count) ->
+                                val active = chip == selectedQuickFilter
+                                var chipFocused by remember { mutableStateOf(false) }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            when {
+                                                chipFocused -> Color.White
+                                                active -> Pink.copy(alpha = 0.28f)
+                                                else -> Color.White.copy(alpha = 0.08f)
+                                            }
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (active) Pink.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f),
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .onFocusChanged { chipFocused = it.isFocused }
+                                        .clickable {
+                                            selectedQuickFilter = chip
+                                            focusedIndex = 0
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "$chip ($count)",
+                                        style = ArflixTypography.caption.copy(
+                                            fontSize = 11.sp,
+                                            fontWeight = if (active || chipFocused) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = when {
+                                            chipFocused -> Color.Black
+                                            active -> Color.White
+                                            else -> TextSecondary
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (streams.isEmpty()) {
                         val stillSearching = isLoading || (completedAddons < totalAddons && totalAddons > 0)
                         Box(
@@ -907,6 +1015,46 @@ fun StreamSelector(
                             isCompact = true,
                             modifier = Modifier.padding(bottom = 8.dp)
                         )
+                    }
+
+                    // Quick filter chips (Mobile)
+                    if (quickFilterOptions.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            quickFilterOptions.forEach { (chip, count) ->
+                                val active = chip == selectedQuickFilter
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (active) Pink.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f))
+                                        .border(
+                                            1.dp,
+                                            if (active) Pink.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f),
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable {
+                                            selectedQuickFilter = chip
+                                            focusedIndex = 0
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "$chip ($count)",
+                                        style = ArflixTypography.caption.copy(
+                                            fontSize = 11.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (active) Color.White else TextSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     // Stream list or loading/empty states

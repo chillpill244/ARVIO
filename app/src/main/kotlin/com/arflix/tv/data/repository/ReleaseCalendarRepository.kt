@@ -131,10 +131,35 @@ class ReleaseCalendarRepository @Inject constructor(
                 if (simklConnected) runCatching { simklSyncService.getWatchedEpisodes() }.getOrDefault(emptySet())
                 else emptySet()
             }
+            // Also include in-progress watching shows (not just watchlisted items!)
+            val traktWatchingJob = async {
+                if (traktConnected) {
+                    runCatching { traktRepository.getContinueWatching(forceRefresh = false) }
+                        .getOrDefault(emptyList())
+                        .filter { it.mediaType == MediaType.TV }
+                        .map { it.toCalendarMediaItem() }
+                } else emptyList()
+            }
+            val simklWatchingJob = async {
+                if (simklConnected) {
+                    runCatching { simklSyncService.getContinueWatching(forceRefresh = false) }
+                        .getOrDefault(emptyList())
+                        .filter { it.mediaType == MediaType.TV }
+                        .map { it.toCalendarMediaItem() }
+                } else emptyList()
+            }
 
+            val traktWatching = traktWatchingJob.await()
+            val simklWatching = simklWatchingJob.await()
             sourceItems[ReleaseCalendarSource.LOCAL] = localJob.await()
-            if (traktConnected) sourceItems[ReleaseCalendarSource.TRAKT] = traktJob.await()
-            if (simklConnected) sourceItems[ReleaseCalendarSource.SIMKL] = simklJob.await()
+            if (traktConnected) {
+                sourceItems[ReleaseCalendarSource.TRAKT] = (traktJob.await() + traktWatching)
+                    .distinctBy { it.mediaType to it.id }
+            }
+            if (simklConnected) {
+                sourceItems[ReleaseCalendarSource.SIMKL] = (simklJob.await() + simklWatching)
+                    .distinctBy { it.mediaType to it.id }
+            }
 
             watchedMovies.addAll(traktWatchedMoviesJob.await())
             watchedMovies.addAll(simklWatchedMoviesJob.await())
@@ -322,6 +347,17 @@ class ReleaseCalendarRepository @Inject constructor(
         }
         return out
     }
+
+    private fun ContinueWatchingItem.toCalendarMediaItem(): MediaItem = MediaItem(
+        id = id,
+        title = title,
+        overview = overview,
+        mediaType = mediaType,
+        image = posterPath.orEmpty(),
+        backdrop = backdropPath,
+        year = year,
+        releaseDate = releaseDate.takeIf { it.isNotBlank() }
+    )
 
     private fun parseLocalDate(raw: String?): LocalDate? {
         if (raw.isNullOrBlank()) return null

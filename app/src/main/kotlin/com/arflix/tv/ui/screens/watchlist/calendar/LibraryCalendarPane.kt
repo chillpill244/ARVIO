@@ -35,6 +35,16 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Refresh
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,7 +109,29 @@ fun LibraryCalendarPane(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isTouch = LocalDeviceType.current.isTouchDevice()
+    val context = LocalContext.current
     var filterOpen by remember { mutableStateOf(false) }
+    var pendingReminderRelease by remember { mutableStateOf<CalendarRelease?>(null) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingReminderRelease
+        pendingReminderRelease = null
+        if (granted && pending != null) {
+            viewModel.toggleReminder(pending)
+        }
+    }
+    val onToggleReminder: (CalendarRelease) -> Unit = { release ->
+        val alreadyFollowed = "${release.media.mediaType.name}:${release.media.id}" in state.followedKeys
+        if (!alreadyFollowed && isTouch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingReminderRelease = release
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.toggleReminder(release)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.ensureLoaded()
@@ -127,6 +159,7 @@ fun LibraryCalendarPane(
             CalendarUpcomingContent(
                 state = state,
                 isTouch = isTouch,
+                onToggleReminder = onToggleReminder,
                 onOpenDetails = onOpenDetails
             )
         } else {
@@ -136,6 +169,7 @@ fun LibraryCalendarPane(
                 onChangeMonth = viewModel::changeMonth,
                 onJumpToday = viewModel::jumpToToday,
                 onSelectDate = viewModel::selectDate,
+                onToggleReminder = onToggleReminder,
                 onOpenDetails = onOpenDetails
             )
         }
@@ -306,6 +340,7 @@ private fun CalendarPillButton(
 private fun CalendarUpcomingContent(
     state: ReleaseCalendarUiState,
     isTouch: Boolean,
+    onToggleReminder: (CalendarRelease) -> Unit,
     onOpenDetails: (MediaType, Int) -> Unit
 ) {
     val agenda = state.agenda
@@ -360,7 +395,9 @@ private fun CalendarUpcomingContent(
                     subtitle = "Unwatched recent releases",
                     cards = agenda.outNow,
                     today = state.today,
+                    followedKeys = state.followedKeys,
                     isTouch = isTouch,
+                    onToggleReminder = onToggleReminder,
                     onOpenDetails = onOpenDetails
                 )
             }
@@ -372,7 +409,9 @@ private fun CalendarUpcomingContent(
                 subtitle = null,
                 cards = day.cards,
                 today = state.today,
+                followedKeys = state.followedKeys,
                 isTouch = isTouch,
+                onToggleReminder = onToggleReminder,
                 onOpenDetails = onOpenDetails
             )
         }
@@ -384,7 +423,9 @@ private fun CalendarUpcomingContent(
                     subtitle = "Upcoming movies in the next 6 months",
                     cards = agenda.later,
                     today = state.today,
+                    followedKeys = state.followedKeys,
                     isTouch = isTouch,
+                    onToggleReminder = onToggleReminder,
                     onOpenDetails = onOpenDetails
                 )
             }
@@ -398,7 +439,9 @@ private fun CalendarCardRowSection(
     subtitle: String?,
     cards: List<CalendarCard>,
     today: LocalDate,
+    followedKeys: Set<String>,
     isTouch: Boolean,
+    onToggleReminder: (CalendarRelease) -> Unit,
     onOpenDetails: (MediaType, Int) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -423,10 +466,13 @@ private fun CalendarCardRowSection(
             horizontalArrangement = Arrangement.spacedBy(if (isTouch) 12.dp else 16.dp)
         ) {
             items(cards, key = { it.key }) { card ->
+                val followed = "${card.media.mediaType.name}:${card.media.id}" in followedKeys
                 CalendarReleaseCard(
                     card = card,
                     today = today,
+                    isFollowed = followed,
                     isTouch = isTouch,
+                    onToggleReminder = { onToggleReminder(card.lead) },
                     onClick = { onOpenDetails(card.media.mediaType, card.media.id) }
                 )
             }
@@ -438,7 +484,9 @@ private fun CalendarCardRowSection(
 private fun CalendarReleaseCard(
     card: CalendarCard,
     today: LocalDate,
+    isFollowed: Boolean,
     isTouch: Boolean,
+    onToggleReminder: () -> Unit,
     onClick: () -> Unit
 ) {
     val lead = card.lead
@@ -536,6 +584,33 @@ private fun CalendarReleaseCard(
                         color = Color.Black
                     )
                 }
+            } else if (!card.watched && !card.outNow) {
+                var bellFocused by remember { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                bellFocused -> Color.White
+                                isFollowed -> Pink.copy(alpha = 0.9f)
+                                else -> Color.Black.copy(alpha = 0.65f)
+                            }
+                        )
+                        .onFocusChanged { bellFocused = it.isFocused }
+                        .clickable(onClick = onToggleReminder)
+                        .focusable(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isFollowed) Icons.Filled.Notifications else Icons.Outlined.Notifications,
+                        contentDescription = if (isFollowed) "Remove reminder" else "Remind me",
+                        tint = if (bellFocused) Color.Black else Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
             }
             Text(
                 text = card.media.title,
@@ -569,6 +644,7 @@ private fun CalendarMonthContent(
     onChangeMonth: (Long) -> Unit,
     onJumpToday: () -> Unit,
     onSelectDate: (LocalDate) -> Unit,
+    onToggleReminder: (CalendarRelease) -> Unit,
     onOpenDetails: (MediaType, Int) -> Unit
 ) {
     val entriesByDate = state.monthEntriesByDate
@@ -754,10 +830,13 @@ private fun CalendarMonthContent(
         } else {
             items(selectedReleases, key = { "month_rel_${it.id}" }) { release ->
                 val watched = state.watched.isWatched(release)
+                val followed = "${release.media.mediaType.name}:${release.media.id}" in state.followedKeys
                 CalendarMonthReleaseRow(
                     release = release,
                     watched = watched,
+                    isFollowed = followed,
                     isTouch = isTouch,
+                    onToggleReminder = { onToggleReminder(release) },
                     onClick = { onOpenDetails(release.media.mediaType, release.media.id) }
                 )
             }
@@ -777,7 +856,9 @@ private fun CalendarLegendDot(color: Color, label: String) {
 private fun CalendarMonthReleaseRow(
     release: CalendarRelease,
     watched: Boolean,
+    isFollowed: Boolean,
     isTouch: Boolean,
+    onToggleReminder: () -> Unit,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -842,6 +923,15 @@ private fun CalendarMonthReleaseRow(
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text("Watched", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+            }
+        } else {
+            IconButton(onClick = onToggleReminder, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = if (isFollowed) Icons.Filled.Notifications else Icons.Outlined.Notifications,
+                    contentDescription = if (isFollowed) "Remove reminder" else "Remind me",
+                    tint = if (isFollowed) Pink else TextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

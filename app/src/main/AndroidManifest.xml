@@ -132,6 +132,10 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".data.repository.CalendarReminderReceiver"
+            android:exported="false" />
+
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"

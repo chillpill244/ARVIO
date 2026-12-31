@@ -134,7 +134,7 @@ internal object ArvioCollections {
         }
     }
 
-    private fun parseFolder(
+    internal fun parseFolder(
         folder: JsonObject,
         group: CollectionGroupKind,
         railKey: String?

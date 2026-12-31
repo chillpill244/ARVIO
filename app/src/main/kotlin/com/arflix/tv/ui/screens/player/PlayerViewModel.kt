@@ -1804,7 +1804,7 @@ class PlayerViewModel @Inject constructor(
         } else {
             streams
         }
-        val bestScored = SmartStreamScorer.pickBest(
+        val ranked = SmartStreamScorer.rank(
             streams = preferredPool,
             device = device,
             isEpisode = isEpisode,
@@ -1813,14 +1813,72 @@ class PlayerViewModel @Inject constructor(
             hostHealthPenalty = { streamRepository.getPlaybackHostHealthPenalty(it) },
             addonHealthBias = { streamRepository.getAddonHealthBias(it) }
         )
-        val selected = bestScored?.stream ?: preferredPool.first()
-        playbackDiag(
-            "autoplaySelected selected=${streamDiag(selected)} " +
-                "score=${bestScored?.score} reasons=${bestScored?.reasons} " +
-                "maxLines=${device.maxComfortableLines} cellular=${device.onCellularOrMetered} " +
-                "dv=${device.supportsDolbyVision} hdr=${device.supportsHdr}"
-        )
-        selectStream(selected)
+        val playable = ranked.filter { !it.metadata.isLowQuality && !it.metadata.isMagnet && !it.metadata.notWebReady }
+            .ifEmpty { ranked.filter { !it.metadata.isMagnet } }
+            .ifEmpty { ranked }
+        val fallback = playable.firstOrNull()
+        viewModelScope.launch {
+            val validated = prevalidateTopStream(playable.map { it.stream }, maxChecks = 3)
+            val selected = validated ?: fallback?.stream ?: preferredPool.first()
+            val chosenScore = ranked.firstOrNull { it.stream === selected }
+            playbackDiag(
+                "autoplaySelected selected=${streamDiag(selected)} " +
+                    "score=${chosenScore?.score} reasons=${chosenScore?.reasons} " +
+                    "prevalidated=${validated != null} " +
+                    "maxLines=${device.maxComfortableLines} cellular=${device.onCellularOrMetered} " +
+                    "dv=${device.supportsDolbyVision} hdr=${device.supportsHdr}"
+            )
+            selectStream(selected)
+        }
+    }
+
+    /**
+     * Quickly probes the top [maxChecks] ranked HTTP URLs with HEAD (falling back to Range GET
+     * on 405/403) so dead links (404/410/5xx/DNS/timeout) fail over in <1–2s instead of waiting
+     * for ExoPlayer's full startup timeout.
+     */
+    private suspend fun prevalidateTopStream(
+        candidates: List<StreamSource>,
+        maxChecks: Int = 3
+    ): StreamSource? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val probeClient = com.arflix.tv.network.OkHttpProvider.playbackClient.newBuilder()
+            .connectTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+        for (stream in candidates.take(maxChecks)) {
+            val url = stream.url?.trim().orEmpty()
+            if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+                return@withContext stream
+            }
+            val headers = stream.behaviorHints?.proxyHeaders?.request.orEmpty()
+            val alive = runCatching {
+                val headReq = okhttp3.Request.Builder().url(url).head().apply {
+                    headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) header(k, v) }
+                }.build()
+                probeClient.newCall(headReq).execute().use { resp ->
+                    when {
+                        resp.code in 200..399 -> true
+                        resp.code == 405 || resp.code == 403 || resp.code == 400 -> {
+                            val rangeReq = okhttp3.Request.Builder().url(url).get()
+                                .header("Range", "bytes=0-0")
+                                .apply {
+                                    headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) header(k, v) }
+                                }.build()
+                            probeClient.newCall(rangeReq).execute().use { r2 -> r2.code in 200..399 }
+                        }
+                        else -> false
+                    }
+                }
+            }.getOrDefault(false)
+            if (alive) {
+                playbackDiag("prevalidate OK: ${streamDiag(stream)}")
+                return@withContext stream
+            } else {
+                playbackDiag("prevalidate SKIP dead URL: ${streamDiag(stream)}")
+            }
+        }
+        null
     }
 
     private fun hasRequestedPreferredStream(streams: List<StreamSource>): Boolean {
