@@ -11,6 +11,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -539,33 +540,41 @@ fun WatchlistScreen(
                             }
                         }
                         uiState.layoutMode == WatchlistLayoutMode.GRID -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = cardWidth),
-                                modifier = Modifier.weight(1f).fillMaxWidth(),
-                                contentPadding = PaddingValues(
-                                    top = 4.dp,
-                                    bottom = 24.dp + LocalAppBottomBarPadding.current
-                                ),
-                                horizontalArrangement = Arrangement.spacedBy(if (isMobile) 12.dp else 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(if (isMobile) 14.dp else 16.dp)
-                            ) {
-                                itemsIndexed(
-                                    items = filteredItems,
-                                    key = { _, item -> "grid_${item.mediaType.name}_${item.id}" }
-                                ) { idx, item ->
-                                    val isWatched = uiState.isItemWatched(item)
-                                    val logoUrl = logoUrls["${item.mediaType}_${item.id}"]
-                                    WatchlistMediaCard(
-                                        item = item,
-                                        width = cardWidth,
-                                        isLandscape = !usePosterCards,
-                                        logoUrl = logoUrl,
-                                        isWatched = isWatched,
-                                        isMobile = isMobile,
-                                        modifier = if (idx == 0 && !isMobile) Modifier.focusRequester(firstContentFocusRequester) else Modifier,
-                                        onClick = { onNavigateToDetails(item.mediaType, item.id) },
-                                        onLongClick = { viewModel.removeFromWatchlist(item) }
-                                    )
+                            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                val gap = if (isMobile) 12.dp else 14.dp
+                                val cols = ((maxWidth + gap) / (cardWidth + gap)).toInt().coerceAtLeast(1)
+                                val gridContentWidth = (cardWidth * cols) + (gap * (cols - 1))
+                                val sideInset = ((maxWidth - gridContentWidth) / 2).coerceAtLeast(0.dp)
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(cols),
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(
+                                        start = sideInset,
+                                        end = sideInset,
+                                        top = 6.dp,
+                                        bottom = 24.dp + LocalAppBottomBarPadding.current
+                                    ),
+                                    horizontalArrangement = Arrangement.spacedBy(gap),
+                                    verticalArrangement = Arrangement.spacedBy(if (isMobile) 14.dp else 16.dp)
+                                ) {
+                                    itemsIndexed(
+                                        items = filteredItems,
+                                        key = { _, item -> "grid_${item.mediaType.name}_${item.id}" }
+                                    ) { idx, item ->
+                                        val isWatched = uiState.isItemWatched(item)
+                                        val logoUrl = logoUrls["${item.mediaType}_${item.id}"]
+                                        WatchlistMediaCard(
+                                            item = item,
+                                            width = cardWidth,
+                                            isLandscape = !usePosterCards,
+                                            logoUrl = logoUrl,
+                                            isWatched = isWatched,
+                                            isMobile = isMobile,
+                                            modifier = if (idx == 0 && !isMobile) Modifier.focusRequester(firstContentFocusRequester) else Modifier,
+                                            onClick = { onNavigateToDetails(item.mediaType, item.id) },
+                                            onLongClick = { viewModel.removeFromWatchlist(item) }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -856,6 +865,7 @@ private fun WatchlistMediaCard(
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
+            .width(width)
             .then(
                 if (!isMobile) {
                     Modifier

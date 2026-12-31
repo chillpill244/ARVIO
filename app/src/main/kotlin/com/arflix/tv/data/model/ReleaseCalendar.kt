@@ -13,8 +13,8 @@ private const val FILM_DAYS_AHEAD = 14L
 private const val FILM_LATER_DAYS_AHEAD = 180L
 
 enum class ReleaseCalendarSource(val id: String, val label: String) {
-    ALL("all", "All watchlists"),
-    LOCAL("local", "MUVIO watchlist"),
+    ALL("all", "All tracked"),
+    LOCAL("local", "MUVIO"),
     TRAKT("trakt", "Trakt"),
     SIMKL("simkl", "SIMKL")
 }

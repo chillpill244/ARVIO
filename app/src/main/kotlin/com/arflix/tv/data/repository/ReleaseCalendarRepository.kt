@@ -52,7 +52,8 @@ class ReleaseCalendarRepository @Inject constructor(
     private val profileManager: ProfileManager
 ) {
     private val apiKey = Constants.TMDB_API_KEY
-    private val tmdbSemaphore = Semaphore(4)
+    private val tmdbSemaphore = Semaphore(6)
+    private val maxExtraWatchedShows = 120
 
     private data class CacheEntry(
         val profileId: String,
@@ -105,14 +106,18 @@ class ReleaseCalendarRepository @Inject constructor(
         val sourceItems = linkedMapOf<ReleaseCalendarSource, List<MediaItem>>()
         val availableSources = mutableListOf(ReleaseCalendarSource.ALL, ReleaseCalendarSource.LOCAL)
 
-        val traktConnected = runCatching { traktRepository.isAuthenticated.first() }.getOrDefault(false)
+        val traktConnected = runCatching {
+            traktRepository.isAuthenticated.first() || traktRepository.hasTrakt()
+        }.getOrDefault(false)
         val simklConnected = runCatching { simklAuthManager.isConnected(profileId) }.getOrDefault(false)
         if (traktConnected) availableSources.add(ReleaseCalendarSource.TRAKT)
         if (simklConnected) availableSources.add(ReleaseCalendarSource.SIMKL)
 
-        // Load watchlists + watched state in parallel
+        // Load watchlists + continue watching + watched state in parallel
         val watchedMovies = mutableSetOf<Int>()
         val watchedEpisodes = mutableSetOf<String>()
+        val traktWatchedShowIds = linkedSetOf<Int>()
+        val simklWatchedShowIds = linkedSetOf<Int>()
 
         coroutineScope {
             val localJob = async {
@@ -133,27 +138,43 @@ class ReleaseCalendarRepository @Inject constructor(
                     .getOrDefault(emptyList())
             }
             val traktWatchedMoviesJob = async {
-                if (traktConnected) runCatching { traktRepository.getWatchedMovies() }.getOrDefault(emptySet())
-                else runCatching { traktRepository.getWatchedMoviesFromCache() }.getOrDefault(emptySet())
+                if (traktConnected) {
+                    runCatching { traktRepository.getWatchedMovies() }
+                        .getOrDefault(emptySet())
+                        .ifEmpty { runCatching { traktRepository.getWatchedMoviesFromCache() }.getOrDefault(emptySet()) }
+                } else {
+                    runCatching { traktRepository.getWatchedMoviesFromCache() }.getOrDefault(emptySet())
+                }
             }
             val traktWatchedEpisodesJob = async {
-                if (traktConnected) runCatching { traktRepository.getWatchedEpisodes() }.getOrDefault(emptySet())
-                else runCatching { traktRepository.getWatchedEpisodesFromCache() }.getOrDefault(emptySet())
+                if (traktConnected) {
+                    runCatching { traktRepository.getWatchedEpisodes() }
+                        .getOrDefault(emptySet())
+                        .ifEmpty { runCatching { traktRepository.getWatchedEpisodesFromCache() }.getOrDefault(emptySet()) }
+                } else {
+                    runCatching { traktRepository.getWatchedEpisodesFromCache() }.getOrDefault(emptySet())
+                }
             }
             val simklWatchedMoviesJob = async {
-                if (simklConnected) runCatching { simklSyncService.getWatchedMovies() }.getOrDefault(emptySet())
-                else emptySet()
+                if (simklConnected) {
+                    runCatching { simklSyncService.getWatchedMovies() }
+                        .getOrDefault(emptySet())
+                        .ifEmpty { runCatching { simklSyncService.getWatchedMoviesFromCache() }.getOrDefault(emptySet()) }
+                } else emptySet()
             }
             val simklWatchedEpisodesJob = async {
-                if (simklConnected) runCatching { simklSyncService.getWatchedEpisodes() }.getOrDefault(emptySet())
-                else emptySet()
+                if (simklConnected) {
+                    runCatching { simklSyncService.getWatchedEpisodes() }
+                        .getOrDefault(emptySet())
+                        .ifEmpty { runCatching { simklSyncService.getWatchedEpisodesFromCache() }.getOrDefault(emptySet()) }
+                } else emptySet()
             }
-            // Also include in-progress watching shows (not just watchlisted items!)
+            // In-progress watching shows (not just watchlisted items!)
             val traktWatchingJob = async {
                 if (traktConnected) {
                     runCatching { traktRepository.getContinueWatching(forceRefresh = false) }
                         .getOrDefault(emptyList())
-                        .filter { it.mediaType == MediaType.TV }
+                        .filter { it.mediaType == MediaType.TV && it.id > 0 }
                         .map { it.toCalendarMediaItem() }
                 } else emptyList()
             }
@@ -161,7 +182,8 @@ class ReleaseCalendarRepository @Inject constructor(
                 if (simklConnected) {
                     runCatching { simklSyncService.getContinueWatching(forceRefresh = false) }
                         .getOrDefault(emptyList())
-                        .filter { it.mediaType == MediaType.TV }
+                        .ifEmpty { runCatching { simklSyncService.getCachedContinueWatching() }.getOrDefault(emptyList()) }
+                        .filter { it.mediaType == MediaType.TV && it.id > 0 }
                         .map { it.toCalendarMediaItem() }
                 } else emptyList()
             }
@@ -175,31 +197,54 @@ class ReleaseCalendarRepository @Inject constructor(
                     .getOrDefault(emptyList())
             }
 
+            val localWatchlist = localJob.await()
+            val traktWatchlist = traktJob.await()
+            val simklWatchlist = simklJob.await()
             val traktWatching = traktWatchingJob.await()
             val simklWatching = simklWatchingJob.await()
             val localHistory = localHistoryJob.await()
             val localCw = localCwJob.await()
+            val traktWatchedEps = traktWatchedEpisodesJob.await()
+            val simklWatchedEps = simklWatchedEpisodesJob.await()
+
+            // Extract ALL show TMDB IDs from watched episode history so caught-up
+            // continuing shows (not returned by getContinueWatching because the next
+            // episode hasn't aired yet!) ALSO appear on the calendar!
+            traktWatchedEps.forEach { extractShowTmdbId(it)?.let(traktWatchedShowIds::add) }
+            simklWatchedEps.forEach { extractShowTmdbId(it)?.let(simklWatchedShowIds::add) }
+
             val localHistoryTv = localHistory
                 .filter { it.media_type.equals("tv", ignoreCase = true) && it.show_tmdb_id > 0 }
                 .map { it.toCalendarMediaItem() }
             val localCwTv = localCw
                 .filter { it.mediaType == MediaType.TV && it.id > 0 }
                 .map { it.toCalendarMediaItem() }
-            sourceItems[ReleaseCalendarSource.LOCAL] = (localJob.await() + localCwTv + localHistoryTv)
+
+            // Priority 1: watchlist + active continue watching
+            sourceItems[ReleaseCalendarSource.LOCAL] = (localWatchlist + localCwTv + localHistoryTv)
                 .distinctBy { it.mediaType to it.id }
             if (traktConnected) {
-                sourceItems[ReleaseCalendarSource.TRAKT] = (traktJob.await() + traktWatching)
+                val traktExtraWatchedStubs = traktWatchedShowIds
+                    .map { showStubMediaItem(it) }
+                sourceItems[ReleaseCalendarSource.TRAKT] = (traktWatchlist + traktWatching + traktExtraWatchedStubs)
+                    .distinctBy { it.mediaType to it.id }
+            } else if (traktWatchedShowIds.isNotEmpty()) {
+                // Include cached watched shows even if auth check flickers
+                val cachedStubs = traktWatchedShowIds.map { showStubMediaItem(it) }
+                sourceItems[ReleaseCalendarSource.LOCAL] = (sourceItems[ReleaseCalendarSource.LOCAL].orEmpty() + cachedStubs)
                     .distinctBy { it.mediaType to it.id }
             }
             if (simklConnected) {
-                sourceItems[ReleaseCalendarSource.SIMKL] = (simklJob.await() + simklWatching)
+                val simklExtraWatchedStubs = simklWatchedShowIds
+                    .map { showStubMediaItem(it) }
+                sourceItems[ReleaseCalendarSource.SIMKL] = (simklWatchlist + simklWatching + simklExtraWatchedStubs)
                     .distinctBy { it.mediaType to it.id }
             }
 
             watchedMovies.addAll(traktWatchedMoviesJob.await())
             watchedMovies.addAll(simklWatchedMoviesJob.await())
-            watchedEpisodes.addAll(traktWatchedEpisodesJob.await())
-            watchedEpisodes.addAll(simklWatchedEpisodesJob.await())
+            watchedEpisodes.addAll(traktWatchedEps)
+            watchedEpisodes.addAll(simklWatchedEps)
             localHistory.forEach { entry ->
                 if (entry.progress >= 0.9f && entry.show_tmdb_id > 0) {
                     if (entry.media_type.equals("movie", ignoreCase = true)) {
@@ -209,10 +254,17 @@ class ReleaseCalendarRepository @Inject constructor(
                     }
                 }
             }
+
+            android.util.Log.i(
+                "ReleaseCalendar",
+                "Sources loaded: local=${localWatchlist.size}wl+${localCwTv.size}cw+${localHistoryTv.size}hist, " +
+                    "trakt=${traktWatchlist.size}wl+${traktWatching.size}cw+${traktWatchedShowIds.size}watched, " +
+                    "simkl=${simklWatchlist.size}wl+${simklWatching.size}cw+${simklWatchedShowIds.size}watched"
+            )
         }
 
         val watched = CalendarWatched(movies = watchedMovies, episodes = watchedEpisodes)
-        val mergedTitles = mergeWatchlists(sourceItems)
+        val mergedTitles = mergeWatchlists(sourceItems, maxExtraWatchedShows)
 
         if (mergedTitles.isEmpty()) {
             val emptySnap = CalendarLoadSnapshot(
@@ -273,22 +325,73 @@ class ReleaseCalendarRepository @Inject constructor(
         finalSnap
     }
 
+    private fun extractShowTmdbId(episodeKey: String): Int? {
+        // Episode keys follow "show_tmdb:<tmdbId>:<season>:<episode>"
+        if (!episodeKey.startsWith("show_tmdb:")) return null
+        val secondColon = episodeKey.indexOf(':', startIndex = 10)
+        if (secondColon <= 10) return null
+        return episodeKey.substring(10, secondColon).toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun showStubMediaItem(tmdbId: Int): MediaItem = MediaItem(
+        id = tmdbId,
+        title = "",
+        overview = "",
+        mediaType = MediaType.TV,
+        image = "",
+        backdrop = null
+    )
+
     private fun mergeWatchlists(
-        sourceItems: Map<ReleaseCalendarSource, List<MediaItem>>
+        sourceItems: Map<ReleaseCalendarSource, List<MediaItem>>,
+        maxStubs: Int = 120
     ): List<CalendarMergedTitle> {
         val mediaByKey = LinkedHashMap<Pair<MediaType, Int>, MediaItem>()
         val sourcesByKey = LinkedHashMap<Pair<MediaType, Int>, MutableSet<String>>()
+        val stubKeys = LinkedHashSet<Pair<MediaType, Int>>()
+
+        // First pass: real items (watchlists + continue watching + local history) always kept.
         sourceItems.forEach { (source, items) ->
             items.forEach { item ->
                 if (item.id <= 0) return@forEach
                 val key = item.mediaType to item.id
-                if (!mediaByKey.containsKey(key)) mediaByKey[key] = item
-                sourcesByKey.getOrPut(key) { linkedSetOf() }.add(source.id)
+                if (item.title.isNotBlank()) {
+                    val existing = mediaByKey[key]
+                    if (existing == null || existing.title.isBlank()) mediaByKey[key] = item
+                    sourcesByKey.getOrPut(key) { linkedSetOf() }.add(source.id)
+                }
             }
         }
-        return mediaByKey.map { (key, media) ->
-            CalendarMergedTitle(media = media, sourceIds = sourcesByKey[key].orEmpty())
+
+        // Second pass: caught-up watched-show stubs not already in priority list (capped).
+        var addedStubs = 0
+        sourceItems.forEach { (source, items) ->
+            items.forEach { item ->
+                if (item.id <= 0 || item.title.isNotBlank()) return@forEach
+                val key = item.mediaType to item.id
+                if (key in mediaByKey) {
+                    // Already included as real item; just tag source
+                    sourcesByKey.getOrPut(key) { linkedSetOf() }.add(source.id)
+                } else if (key in stubKeys || addedStubs < maxStubs) {
+                    if (stubKeys.add(key)) addedStubs++
+                    sourcesByKey.getOrPut(key) { linkedSetOf() }.add(source.id)
+                }
+            }
         }
+
+        val result = ArrayList<CalendarMergedTitle>(mediaByKey.size + stubKeys.size)
+        mediaByKey.forEach { (key, media) ->
+            result.add(CalendarMergedTitle(media = media, sourceIds = sourcesByKey[key].orEmpty()))
+        }
+        stubKeys.forEach { key ->
+            result.add(
+                CalendarMergedTitle(
+                    media = showStubMediaItem(key.second),
+                    sourceIds = sourcesByKey[key].orEmpty()
+                )
+            )
+        }
+        return result
     }
 
     private suspend fun fetchReleasesForTitle(
@@ -333,8 +436,8 @@ class ReleaseCalendarRepository @Inject constructor(
         period: CalendarPeriod
     ): List<CalendarRelease> {
         val details = tmdbApi.getTvDetails(title.media.id, apiKey)
-        // Skip shows that have already ended/canceled well before the period
         val statusLower = details.status.orEmpty().lowercase()
+        val isEndedOrCanceled = statusLower.contains("ended") || statusLower.contains("canceled") || statusLower.contains("cancelled")
         val candidateSeasons = details.seasons
             .filter { it.seasonNumber >= 1 }
             .sortedByDescending { it.seasonNumber }
@@ -342,11 +445,16 @@ class ReleaseCalendarRepository @Inject constructor(
                 val airDate = parseLocalDate(season.airDate)
                 when {
                     airDate != null && airDate in period -> true
-                    airDate != null && airDate.isBefore(period.first.minusDays(450)) -> false
                     airDate != null && airDate.isAfter(period.last) -> false
+                    isEndedOrCanceled && airDate != null && airDate.isBefore(period.first.minusDays(90)) -> false
+                    airDate != null && airDate.isBefore(period.first.minusDays(540)) -> {
+                        // Still check latest season on returning/airing shows (long split seasons).
+                        season.seasonNumber == details.numberOfSeasons && !isEndedOrCanceled
+                    }
                     else -> statusLower.contains("returning") ||
                         statusLower.contains("production") ||
                         statusLower.contains("planned") ||
+                        statusLower.contains("airing") ||
                         season.seasonNumber == details.numberOfSeasons
                 }
             }
