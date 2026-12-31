@@ -48,7 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -86,7 +93,9 @@ private val MovieDotColor = Color(0xFFFFB74D)
 fun LibraryCalendarPane(
     onOpenDetails: (MediaType, Int) -> Unit,
     modifier: Modifier = Modifier,
-    viewModel: ReleaseCalendarViewModel = hiltViewModel()
+    viewModel: ReleaseCalendarViewModel = hiltViewModel(),
+    initialFocusRequester: FocusRequester? = null,
+    onExitUp: (() -> Unit)? = null
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isTouch = LocalDeviceType.current.isTouchDevice()
@@ -107,7 +116,9 @@ fun LibraryCalendarPane(
             isTouch = isTouch,
             onSelectView = viewModel::selectView,
             onOpenFilter = { filterOpen = true },
-            onRefresh = viewModel::refresh
+            onRefresh = viewModel::refresh,
+            initialFocusRequester = initialFocusRequester,
+            onExitUp = onExitUp
         )
 
         Spacer(modifier = Modifier.height(if (isTouch) 12.dp else 16.dp))
@@ -149,10 +160,24 @@ private fun CalendarControlsBar(
     isTouch: Boolean,
     onSelectView: (CalendarView) -> Unit,
     onOpenFilter: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    initialFocusRequester: FocusRequester? = null,
+    onExitUp: (() -> Unit)? = null
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .onPreviewKeyEvent { event ->
+                if (!isTouch && onExitUp != null &&
+                    event.type == KeyEventType.KeyDown &&
+                    event.key == Key.DirectionUp
+                ) {
+                    onExitUp()
+                    true
+                } else {
+                    false
+                }
+            },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -169,6 +194,7 @@ private fun CalendarControlsBar(
                 selected = state.view == CalendarView.UPCOMING,
                 isTouch = isTouch,
                 transparentUnselected = true,
+                modifier = if (initialFocusRequester != null) Modifier.focusRequester(initialFocusRequester) else Modifier,
                 onClick = { onSelectView(CalendarView.UPCOMING) }
             )
             CalendarPillButton(
@@ -227,6 +253,7 @@ private fun CalendarPillButton(
     isTouch: Boolean,
     transparentUnselected: Boolean = false,
     leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -246,7 +273,7 @@ private fun CalendarPillButton(
         else -> Color.White
     }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .heightIn(min = if (isTouch) 36.dp else 30.dp)
             .clip(CircleShape)
             .background(bg)

@@ -112,10 +112,13 @@ fun WatchlistScreen(
         if (isMobile) 200.dp else 230.dp
     }
     var isSidebarFocused by remember { mutableStateOf(false) }
+    var isTabBarFocused by remember { mutableStateOf(false) }
+    var focusedTvTabPos by remember { mutableIntStateOf(if (initialTab == 2) 1 else 0) }
     val hasProfile = currentProfile != null
     val maxSidebarIndex = topBarMaxIndex(hasProfile)
     var sidebarFocusIndex by remember { mutableIntStateOf(if (hasProfile) 3 else 2) }
     val rootFocusRequester = remember { FocusRequester() }
+    val calendarFocusRequester = remember { FocusRequester() }
     var focusedSectionIndex by remember { mutableIntStateOf(0) }
     var focusedItemIndex by remember { mutableIntStateOf(0) }
     var enterKeyDownTimeMs by remember { mutableLongStateOf(-1L) }
@@ -164,11 +167,16 @@ fun WatchlistScreen(
     }
 
     val totalItems = uiState.movies.size + uiState.series.size
-    LaunchedEffect(uiState.isLoading, totalItems) {
-        if (!uiState.isLoading && totalItems == 0) {
+    LaunchedEffect(uiState.isLoading, totalItems, selectedTab) {
+        if (selectedTab == 2) {
+            isSidebarFocused = false
+            isTabBarFocused = false
+            delay(80)
+            runCatching { calendarFocusRequester.requestFocus() }
+        } else if (!uiState.isLoading && totalItems == 0 && !isTabBarFocused) {
             isSidebarFocused = true
             sidebarFocusIndex = if (hasProfile) 3 else SidebarItem.WATCHLIST.ordinal
-        } else if (!uiState.isLoading && totalItems > 0 && !isSidebarFocused) {
+        } else if (!uiState.isLoading && totalItems > 0 && !isSidebarFocused && !isTabBarFocused) {
             delay(80)
             runCatching { rootFocusRequester.requestFocus() }
         }
@@ -181,10 +189,12 @@ fun WatchlistScreen(
             .focusRequester(rootFocusRequester)
             .focusable()
             .onKeyEvent { event ->
-                // Let Calendar tab handle its own D-pad focus naturally; keep Back working.
-                if (selectedTab == 2) {
+                // Let Calendar tab handle its own D-pad focus naturally; Back returns to tab bar, then top bar.
+                if (selectedTab == 2 && !isSidebarFocused && !isTabBarFocused) {
                     if (event.type == KeyEventType.KeyDown && (event.key == Key.Back || event.key == Key.Escape)) {
-                        if (isSidebarFocused) onBack() else isSidebarFocused = true
+                        isTabBarFocused = true
+                        focusedTvTabPos = 1
+                        runCatching { rootFocusRequester.requestFocus() }
                         return@onKeyEvent true
                     }
                     return@onKeyEvent false
@@ -192,72 +202,120 @@ fun WatchlistScreen(
                 if (event.type == KeyEventType.KeyDown) {
                     when (event.key) {
                         Key.Back, Key.Escape -> {
-                            if (isSidebarFocused) onBack() else isSidebarFocused = true
+                            when {
+                                isSidebarFocused -> onBack()
+                                isTabBarFocused -> {
+                                    isTabBarFocused = false
+                                    isSidebarFocused = true
+                                }
+                                else -> {
+                                    isTabBarFocused = true
+                                    focusedTvTabPos = if (selectedTab == 2) 1 else 0
+                                }
+                            }
                             true
                         }
                         Key.DirectionLeft -> {
-                            if (!isSidebarFocused) {
-                                if (focusedItemIndex > 0) {
-                                    focusedItemIndex--
-                                } else {
-                                    isSidebarFocused = true
+                            when {
+                                isTabBarFocused -> focusedTvTabPos = (focusedTvTabPos - 1).coerceAtLeast(0)
+                                !isSidebarFocused -> {
+                                    if (focusedItemIndex > 0) {
+                                        focusedItemIndex--
+                                    } else {
+                                        isSidebarFocused = true
+                                    }
                                 }
-                            } else if (sidebarFocusIndex > 0) {
-                                sidebarFocusIndex = (sidebarFocusIndex - 1).coerceIn(0, maxSidebarIndex)
+                                sidebarFocusIndex > 0 -> {
+                                    sidebarFocusIndex = (sidebarFocusIndex - 1).coerceIn(0, maxSidebarIndex)
+                                }
                             }
                             true
                         }
                         Key.DirectionRight -> {
-                            if (!isSidebarFocused) {
-                                val currentSection = sections.getOrNull(focusedSectionIndex)
-                                if (currentSection != null && focusedItemIndex < currentSection.second.size - 1) {
-                                    focusedItemIndex++
+                            when {
+                                isTabBarFocused -> focusedTvTabPos = (focusedTvTabPos + 1).coerceAtMost(1)
+                                !isSidebarFocused -> {
+                                    val currentSection = sections.getOrNull(focusedSectionIndex)
+                                    if (currentSection != null && focusedItemIndex < currentSection.second.size - 1) {
+                                        focusedItemIndex++
+                                    }
                                 }
-                            } else if (sidebarFocusIndex < maxSidebarIndex) {
-                                sidebarFocusIndex = (sidebarFocusIndex + 1).coerceIn(0, maxSidebarIndex)
+                                sidebarFocusIndex < maxSidebarIndex -> {
+                                    sidebarFocusIndex = (sidebarFocusIndex + 1).coerceIn(0, maxSidebarIndex)
+                                }
                             }
                             true
                         }
                         Key.DirectionUp -> {
-                            if (isSidebarFocused) {
-                                // stay in sidebar
-                            } else if (focusedSectionIndex > 0) {
-                                focusedSectionIndex--
-                                focusedItemIndex = 0
-                            } else {
-                                isSidebarFocused = true
+                            when {
+                                isSidebarFocused -> Unit
+                                isTabBarFocused -> {
+                                    isTabBarFocused = false
+                                    isSidebarFocused = true
+                                }
+                                focusedSectionIndex > 0 -> {
+                                    focusedSectionIndex--
+                                    focusedItemIndex = 0
+                                }
+                                else -> {
+                                    isTabBarFocused = true
+                                    focusedTvTabPos = if (selectedTab == 2) 1 else 0
+                                }
                             }
                             true
                         }
                         Key.DirectionDown -> {
-                            if (isSidebarFocused) {
-                                if (totalItems > 0) {
+                            when {
+                                isSidebarFocused -> {
                                     isSidebarFocused = false
-                                    focusedSectionIndex = 0
+                                    isTabBarFocused = true
+                                    focusedTvTabPos = if (selectedTab == 2) 1 else 0
+                                }
+                                isTabBarFocused -> {
+                                    if (selectedTab == 2) {
+                                        isTabBarFocused = false
+                                        runCatching { calendarFocusRequester.requestFocus() }
+                                    } else if (totalItems > 0) {
+                                        isTabBarFocused = false
+                                        focusedSectionIndex = 0
+                                        focusedItemIndex = 0
+                                    }
+                                }
+                                focusedSectionIndex < sections.size - 1 -> {
+                                    focusedSectionIndex++
                                     focusedItemIndex = 0
                                 }
-                            } else if (focusedSectionIndex < sections.size - 1) {
-                                focusedSectionIndex++
-                                focusedItemIndex = 0
                             }
                             true
                         }
                         Key.Enter, Key.DirectionCenter -> {
-                            if (isSidebarFocused) {
-                                if (hasProfile && sidebarFocusIndex == 0) {
-                                    onSwitchProfile()
-                                } else {
-                                    when (topBarFocusedItem(sidebarFocusIndex, hasProfile)) {
-                                        SidebarItem.SEARCH -> onNavigateToSearch()
-                                        SidebarItem.HOME -> onNavigateToHome()
-                                        SidebarItem.WATCHLIST -> {}
-                                        SidebarItem.TV -> onNavigateToTv()
-                                        SidebarItem.SETTINGS -> onNavigateToSettings()
-                                        null -> Unit
+                            when {
+                                isSidebarFocused -> {
+                                    if (hasProfile && sidebarFocusIndex == 0) {
+                                        onSwitchProfile()
+                                    } else {
+                                        when (topBarFocusedItem(sidebarFocusIndex, hasProfile)) {
+                                            SidebarItem.SEARCH -> onNavigateToSearch()
+                                            SidebarItem.HOME -> onNavigateToHome()
+                                            SidebarItem.WATCHLIST -> {}
+                                            SidebarItem.TV -> onNavigateToTv()
+                                            SidebarItem.SETTINGS -> onNavigateToSettings()
+                                            null -> Unit
+                                        }
                                     }
                                 }
-                            } else {
-                                enterKeyDownTimeMs = SystemClock.elapsedRealtime()
+                                isTabBarFocused -> {
+                                    if (focusedTvTabPos == 1) {
+                                        selectedTab = 2
+                                        isTabBarFocused = false
+                                    } else {
+                                        selectedTab = 0
+                                        isTabBarFocused = totalItems == 0
+                                    }
+                                }
+                                else -> {
+                                    enterKeyDownTimeMs = SystemClock.elapsedRealtime()
+                                }
                             }
                             true
                         }
@@ -266,7 +324,7 @@ fun WatchlistScreen(
                 } else if (event.type == KeyEventType.KeyUp) {
                     when (event.key) {
                         Key.Enter, Key.DirectionCenter -> {
-                            if (!isSidebarFocused && enterKeyDownTimeMs >= 0L) {
+                            if (!isSidebarFocused && !isTabBarFocused && enterKeyDownTimeMs >= 0L) {
                                 val holdMs = SystemClock.elapsedRealtime() - enterKeyDownTimeMs
                                 val focusedItem = getFocusedItem()
                                 if (focusedItem != null) {
@@ -363,9 +421,9 @@ fun WatchlistScreen(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    tabs.forEach { (tabId, label) ->
+                    tabs.forEachIndexed { pos, (tabId, label) ->
                         val isSelected = selectedTab == tabId
-                        var tabFocused by remember { mutableStateOf(false) }
+                        val tabFocused = isTabBarFocused && focusedTvTabPos == pos
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
@@ -376,12 +434,12 @@ fun WatchlistScreen(
                                         else -> Color.Transparent
                                     }
                                 )
-                                .onFocusChanged { tabFocused = it.isFocused }
                                 .clickable {
                                     isSidebarFocused = false
+                                    isTabBarFocused = false
+                                    focusedTvTabPos = pos
                                     selectedTab = tabId
                                 }
-                                .focusable()
                                 .padding(horizontal = 18.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -400,7 +458,13 @@ fun WatchlistScreen(
             if (selectedTab == 2) {
                 LibraryCalendarPane(
                     onOpenDetails = { type, id -> onNavigateToDetails(type, id) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    initialFocusRequester = calendarFocusRequester,
+                    onExitUp = {
+                        isTabBarFocused = true
+                        focusedTvTabPos = 1
+                        runCatching { rootFocusRequester.requestFocus() }
+                    }
                 )
             } else if (isMobile && selectedTab == 1) {
                 DownloadsTab(

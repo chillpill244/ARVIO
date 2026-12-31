@@ -52,13 +52,14 @@ data class DeviceStreamProfile(
 
     /**
      * Maximum vertical resolution the device should prefer automatically.
-     * - Non-4K decoders or < 3 GB RAM devices stay at 1080p.
+     * - Devices without 4K decoding stay at 1080p.
      * - Mobile devices on cellular/metered data stay at 1080p to buffer less.
+     * - 4K TVs (even with 2–3 GB RAM like Fire TV Stick 4K / Google TV / OLED TVs)
+     *   still prefer 4K DV/HDR10; heavy remuxes are separately deprioritized in the scorer.
      */
     val maxComfortableLines: Int
         get() = when {
             !decodes4kMain10 -> 1080
-            memoryTier == SmartMemoryTier.LOW -> 1080
             isMobileDevice && onCellularOrMetered -> 1080
             else -> 2160
         }
@@ -141,8 +142,12 @@ object DeviceCapabilityProfiler {
         val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val mode = display?.mode
         val metrics = context.resources.displayMetrics
-        val width = mode?.physicalWidth ?: metrics.widthPixels
-        val height = mode?.physicalHeight ?: metrics.heightPixels
+        // Android TV often renders the UI framebuffer at 1080p even on a 4K OLED panel.
+        // Inspect all supported display modes so we capture the true physical panel resolution.
+        val allModes = runCatching { display?.supportedModes.orEmpty() }.getOrDefault(emptyArray())
+        val bestMode = allModes.maxByOrNull { it.physicalWidth.toLong() * it.physicalHeight.toLong() } ?: mode
+        val width = bestMode?.physicalWidth ?: mode?.physicalWidth ?: metrics.widthPixels
+        val height = bestMode?.physicalHeight ?: mode?.physicalHeight ?: metrics.heightPixels
         val externalDisplay = (dm?.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)?.size ?: 0) > 0
 
         val hwDecoders = runCatching {
@@ -155,16 +160,19 @@ object DeviceCapabilityProfiler {
         val av1Decoders = hwDecoders.filter { it.supportsMime(MIME_AV1) }
         val hasDvDecoder = hwDecoders.any { it.supportsMime(MIME_DV) }
 
-        val decodes4k = hevcDecoders.any { it.supports4kMain10(MIME_HEVC, CodecProfileLevel.HEVCProfileMain10) } ||
-            av1Decoders.any { it.supports4kMain10(MIME_AV1, CodecProfileLevel.AV1ProfileMain10) }
-
-        val hdrFormats = readDisplayHdrFormats(display, hasDvDecoder)
-        val memoryMb = readTotalMemoryMb(context)
         val uiMode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
         val isTv = uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
             context.packageManager.hasSystemFeature("android.software.leanback")
+        val panelSupports4k = maxOf(width, height) >= 3800 && minOf(width, height) >= 2100
 
-        return StaticCaps(
+        val decodes4k = hevcDecoders.any { it.supports4kMain10(MIME_HEVC, CodecProfileLevel.HEVCProfileMain10) } ||
+            av1Decoders.any { it.supports4kMain10(MIME_AV1, CodecProfileLevel.AV1ProfileMain10) } ||
+            (isTv && panelSupports4k && (hevcDecoders.isNotEmpty() || hasDvDecoder))
+
+        val hdrFormats = readDisplayHdrFormats(display, hasDvDecoder)
+        val memoryMb = readTotalMemoryMb(context)
+
+        val caps = StaticCaps(
             longSidePx = maxOf(width, height),
             shortSidePx = minOf(width, height),
             hdrFormats = hdrFormats,
@@ -174,8 +182,15 @@ object DeviceCapabilityProfiler {
             decodes4kMain10 = decodes4k,
             memoryMb = memoryMb,
             isMobileDevice = !isTv,
-            externalDisplay = externalDisplay
+            externalDisplay = externalDisplay || (isTv && panelSupports4k)
         )
+        android.util.Log.i(
+            "SmartStream",
+            "DeviceCaps tv=$isTv res=${caps.longSidePx}x${caps.shortSidePx} panel4k=$panelSupports4k " +
+                "dec4k=$decodes4k dv=$hasDvDecoder hevc=${caps.hevcHardware} av1=${caps.av1Hardware} " +
+                "hdr=${caps.hdrFormats} ram=${memoryMb}MB"
+        )
+        return caps
     }
 
     @Suppress("DEPRECATION")

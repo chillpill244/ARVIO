@@ -149,10 +149,11 @@ object SmartStreamScorer {
                 }
             }
 
-            // 6. Heavy 4K protection on limited RAM (< 5.5 GB)
+            // 6. Heavy 4K protection on limited RAM (< 5.5 GB): mild nudge only when RAM is
+            // tight so 4K TVs with 2–3 GB RAM still prefer 4K DV/HDR10 over 1080p.
             if (device.memoryTier != SmartMemoryTier.AMPLE && lines != null && lines >= 2160) {
                 if (meta.releaseSource == SmartReleaseSource.REMUX || (mbps != null && mbps > HEAVY_4K_MBPS)) {
-                    score -= 20.0
+                    score -= 10.0
                 }
             }
 
