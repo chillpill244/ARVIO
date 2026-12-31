@@ -6,6 +6,8 @@ import java.util.Locale
 
 const val CALENDAR_OUT_NOW_DAYS = 14L
 const val CALENDAR_OUT_NOW_FILM_DAYS = 30L
+const val CALENDAR_AGENDA_PAST_DAYS = 7L
+const val CALENDAR_FUTURE_DAYS = 120L
 private const val EPISODE_DAYS_AHEAD = 45L
 private const val FILM_DAYS_AHEAD = 14L
 private const val FILM_LATER_DAYS_AHEAD = 180L
@@ -50,6 +52,72 @@ fun YearMonth.asPeriod(): CalendarPeriod = CalendarPeriod(atDay(1), atEndOfMonth
 fun calendarUpcomingPeriod(today: LocalDate): CalendarPeriod =
     CalendarPeriod(today.minusDays(CALENDAR_OUT_NOW_FILM_DAYS), today.plusDays(FILM_LATER_DAYS_AHEAD))
 
+/** Unified Nuvio-style window: previous month start through 6 months ahead. */
+fun calendarUnifiedPeriod(today: LocalDate): CalendarPeriod {
+    val start = YearMonth.from(today).minusMonths(1).atDay(1)
+    val fourMonthsOut = YearMonth.from(today).plusMonths(4).atEndOfMonth()
+    val filmHorizon = today.plusDays(FILM_LATER_DAYS_AHEAD)
+    val end = if (fourMonthsOut.isAfter(filmHorizon)) fourMonthsOut else filmHorizon
+    return CalendarPeriod(start, end)
+}
+
+fun CalendarRelease.isPremiere(): Boolean =
+    kind == CalendarReleaseKind.EPISODE && seasonNumber == 1 && episodeNumber == 1
+
+fun CalendarRelease.isNewSeasonPremiere(): Boolean =
+    kind == CalendarReleaseKind.EPISODE && (seasonNumber ?: 0) >= 2 && episodeNumber == 1
+
+fun CalendarRelease.episodeCode(): String? {
+    if (kind != CalendarReleaseKind.EPISODE) return null
+    val s = seasonNumber ?: return null
+    val e = episodeNumber ?: return null
+    return "S${s.toString().padStart(2, '0')} E${e.toString().padStart(2, '0')}"
+}
+
+fun nextCalendarDayWithReleases(
+    entriesByDate: Map<LocalDate, List<CalendarRelease>>,
+    after: LocalDate
+): LocalDate? = entriesByDate.keys.filter { it.isAfter(after) }.minOrNull()
+
+fun calendarFocusDayIndex(days: List<CalendarDaySection>, today: LocalDate): Int {
+    val upcoming = days.indexOfFirst { !it.date.isBefore(today) }
+    return if (upcoming >= 0) upcoming else days.lastIndex.coerceAtLeast(0)
+}
+
+/**
+ * Builds chronological day sections (matching Nuvio's Agenda timeline) starting from
+ * [pastDays] before [today] forward through all loaded releases.
+ */
+fun calendarTimelineDays(
+    entries: List<CalendarRelease>,
+    watched: CalendarWatched,
+    today: LocalDate,
+    pastDays: Long = CALENDAR_AGENDA_PAST_DAYS,
+    hideWatched: Boolean = false
+): List<CalendarDaySection> {
+    val start = today.minusDays(pastDays)
+    val filtered = entries
+        .filter { it.date >= start }
+        .filter { !hideWatched || !watched.isWatched(it) }
+        .sortedWith(calendarReleaseOrder)
+
+    return filtered
+        .groupBy { it.date }
+        .toSortedMap()
+        .map { (date, releases) ->
+            CalendarDaySection(
+                date = date,
+                cards = releases.map { release ->
+                    CalendarCard(
+                        releases = listOf(release),
+                        outNow = date < today && !watched.isWatched(release),
+                        watched = watched.isWatched(release)
+                    )
+                }
+            )
+        }
+}
+
 /** What the profile has watched. Episode keys follow "show_tmdb:<show>:<season>:<episode>". */
 data class CalendarWatched(
     val movies: Set<Int> = emptySet(),
@@ -82,6 +150,8 @@ data class CalendarCard(
             releases.all { it.seasonNumber == lead.seasonNumber }
     val isNewSeason: Boolean
         get() = isEpisode && lead.episodeNumber == 1 && (lead.seasonNumber ?: 0) >= 2
+    val isPremiere: Boolean
+        get() = isEpisode && lead.episodeNumber == 1 && lead.seasonNumber == 1
 }
 
 data class CalendarDaySection(

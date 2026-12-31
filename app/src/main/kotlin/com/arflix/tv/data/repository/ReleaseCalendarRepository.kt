@@ -47,6 +47,7 @@ class ReleaseCalendarRepository @Inject constructor(
     private val traktRepository: TraktRepository,
     private val simklAuthManager: SimklAuthManager,
     private val simklSyncService: SimklSyncService,
+    private val watchHistoryRepository: WatchHistoryRepository,
     private val tmdbApi: TmdbApi,
     private val profileManager: ProfileManager
 ) {
@@ -54,6 +55,8 @@ class ReleaseCalendarRepository @Inject constructor(
     private val tmdbSemaphore = Semaphore(4)
 
     private data class CacheEntry(
+        val profileId: String,
+        val period: CalendarPeriod,
         val snapshot: CalendarLoadSnapshot,
         val timestampMs: Long
     )
@@ -63,6 +66,22 @@ class ReleaseCalendarRepository @Inject constructor(
 
     private fun cacheKey(profileId: String, period: CalendarPeriod): String =
         "$profileId|${period.first}|${period.last}"
+
+    private fun findFreshCoveringCache(profileId: String, period: CalendarPeriod): CalendarLoadSnapshot? {
+        val now = System.currentTimeMillis()
+        // Exact hit first
+        periodCache[cacheKey(profileId, period)]?.let { cached ->
+            if (now - cached.timestampMs < CACHE_TTL_MS) return cached.snapshot
+        }
+        // Superset hit (e.g. Month view or Home Coming Up reusing the unified 6-month snapshot)
+        val covering = periodCache.values
+            .filter { it.profileId == profileId && now - it.timestampMs < CACHE_TTL_MS }
+            .firstOrNull { it.period.first <= period.first && it.period.last >= period.last }
+            ?: return null
+        return covering.snapshot.copy(
+            entries = covering.snapshot.entries.filter { it.date in period }
+        )
+    }
 
     fun clearCache() {
         periodCache.clear()
@@ -76,11 +95,9 @@ class ReleaseCalendarRepository @Inject constructor(
         val profileId = profileManager.getProfileIdSync().ifBlank { "default" }
         val key = cacheKey(profileId, period)
         if (!forceRefresh) {
-            periodCache[key]?.let { cached ->
-                if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS) {
-                    onProgress(cached.snapshot)
-                    return@withContext cached.snapshot
-                }
+            findFreshCoveringCache(profileId, period)?.let { cachedSnapshot ->
+                onProgress(cachedSnapshot)
+                return@withContext cachedSnapshot
             }
         }
 
@@ -149,9 +166,27 @@ class ReleaseCalendarRepository @Inject constructor(
                 } else emptyList()
             }
 
+            val localHistoryJob = async {
+                runCatching { watchHistoryRepository.getContinueWatching() }
+                    .getOrDefault(emptyList())
+            }
+            val localCwJob = async {
+                runCatching { traktRepository.getLocalContinueWatching() }
+                    .getOrDefault(emptyList())
+            }
+
             val traktWatching = traktWatchingJob.await()
             val simklWatching = simklWatchingJob.await()
-            sourceItems[ReleaseCalendarSource.LOCAL] = localJob.await()
+            val localHistory = localHistoryJob.await()
+            val localCw = localCwJob.await()
+            val localHistoryTv = localHistory
+                .filter { it.media_type.equals("tv", ignoreCase = true) && it.show_tmdb_id > 0 }
+                .map { it.toCalendarMediaItem() }
+            val localCwTv = localCw
+                .filter { it.mediaType == MediaType.TV && it.id > 0 }
+                .map { it.toCalendarMediaItem() }
+            sourceItems[ReleaseCalendarSource.LOCAL] = (localJob.await() + localCwTv + localHistoryTv)
+                .distinctBy { it.mediaType to it.id }
             if (traktConnected) {
                 sourceItems[ReleaseCalendarSource.TRAKT] = (traktJob.await() + traktWatching)
                     .distinctBy { it.mediaType to it.id }
@@ -165,6 +200,15 @@ class ReleaseCalendarRepository @Inject constructor(
             watchedMovies.addAll(simklWatchedMoviesJob.await())
             watchedEpisodes.addAll(traktWatchedEpisodesJob.await())
             watchedEpisodes.addAll(simklWatchedEpisodesJob.await())
+            localHistory.forEach { entry ->
+                if (entry.progress >= 0.9f && entry.show_tmdb_id > 0) {
+                    if (entry.media_type.equals("movie", ignoreCase = true)) {
+                        watchedMovies.add(entry.show_tmdb_id)
+                    } else if (entry.season != null && entry.episode != null) {
+                        watchedEpisodes.add("show_tmdb:${entry.show_tmdb_id}:${entry.season}:${entry.episode}")
+                    }
+                }
+            }
         }
 
         val watched = CalendarWatched(movies = watchedMovies, episodes = watchedEpisodes)
@@ -178,7 +222,7 @@ class ReleaseCalendarRepository @Inject constructor(
                 warnings = warnings,
                 isComplete = true
             )
-            periodCache[key] = CacheEntry(emptySnap, System.currentTimeMillis())
+            periodCache[key] = CacheEntry(profileId, period, emptySnap, System.currentTimeMillis())
             onProgress(emptySnap)
             return@withContext emptySnap
         }
@@ -224,7 +268,7 @@ class ReleaseCalendarRepository @Inject constructor(
             warnings = warnings.distinct(),
             isComplete = true
         )
-        periodCache[key] = CacheEntry(finalSnap, System.currentTimeMillis())
+        periodCache[key] = CacheEntry(profileId, period, finalSnap, System.currentTimeMillis())
         onProgress(finalSnap)
         finalSnap
     }
@@ -306,7 +350,7 @@ class ReleaseCalendarRepository @Inject constructor(
                         season.seasonNumber == details.numberOfSeasons
                 }
             }
-            .take(2)
+            .take(3)
         if (candidateSeasons.isEmpty()) return emptyList()
 
         val enrichedMedia = title.media.copy(
@@ -347,6 +391,27 @@ class ReleaseCalendarRepository @Inject constructor(
         }
         return out
     }
+
+    private fun WatchHistoryEntry.toCalendarMediaItem(): MediaItem = MediaItem(
+        id = show_tmdb_id,
+        title = title.orEmpty().ifBlank { "Show $show_tmdb_id" },
+        overview = "",
+        mediaType = if (media_type.equals("movie", ignoreCase = true)) MediaType.MOVIE else MediaType.TV,
+        image = poster_path.orEmpty().let { raw ->
+            when {
+                raw.isBlank() -> ""
+                raw.startsWith("http") -> raw
+                else -> "${Constants.IMAGE_BASE}$raw"
+            }
+        },
+        backdrop = backdrop_path?.let { raw ->
+            when {
+                raw.isBlank() -> null
+                raw.startsWith("http") -> raw
+                else -> "${Constants.BACKDROP_BASE}$raw"
+            }
+        }
+    )
 
     private fun ContinueWatchingItem.toCalendarMediaItem(): MediaItem = MediaItem(
         id = id,
